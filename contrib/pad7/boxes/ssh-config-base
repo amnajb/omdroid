@@ -1,0 +1,15 @@
+# omdroid boxes — base SSH settings tuned for a tablet on Tailscale.
+Include ~/.ssh/config.d/*
+
+Host *
+    # No ControlMaster: proot cannot pass the master's unix socket (first connect fails).
+    ControlMaster no
+    # Notice a dead link fast (tablet sleep / Wi-Fi switch) so boxes-attach can reconnect.
+    ServerAliveInterval 15
+    ServerAliveCountMax 3
+    ConnectTimeout 8
+    TCPKeepAlive no
+    # Tailnet hosts are new to this tablet; trust on first use, refuse changed keys.
+    StrictHostKeyChecking accept-new
+    IdentityFile ~/.ssh/id_ed25519
+    AddKeysToAgent yes

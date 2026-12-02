@@ -1,0 +1,20 @@
+#!/bin/bash
+# boxes-attach <box> [session] — SSH into a box and attach its persistent tmux session,
+# reconnecting automatically when the link drops (tablet sleep, Wi-Fi change, roaming).
+# A clean exit (you detach with prefix+d or exit the shell) ends the loop.
+b=${1:?usage: boxes-attach <box> [session]}
+s=${2:-${BOXES_SESSION:-main}}
+printf '\033]0;box: %s\007' "$b"
+remote="PATH=\$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:\$PATH; command -v tmux >/dev/null 2>&1 && exec tmux new -A -s '$s' || exec \${SHELL:-bash} -l"
+tries=0
+while :; do
+  start=$SECONDS
+  TERM=xterm-256color ssh -t "$b" "$remote"   # foot TERM is unknown on most servers
+  rc=$?
+  [[ $rc -eq 0 ]] && exit 0                       # detached or logged out on purpose
+  (( SECONDS - start > 30 )) && tries=0           # it was up for a while: fresh backoff
+  tries=$((tries + 1)); wait=$(( tries < 5 ? tries * 2 : 10 ))
+  [[ $rc -eq 255 ]] || echo
+  printf '\033[33m[%s] connection lost (rc %s). Reconnecting in %ss — Ctrl-C to stop.\033[0m\n' "$b" "$rc" "$wait"
+  sleep "$wait" || exit 130
+done

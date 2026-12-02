@@ -1,0 +1,4 @@
+# name  user  address   (user ? = not set yet: boxes add <name> <user>)
+# Copy to ~/.config/boxes/hosts in the guest. Addresses are best given as tailnet IPs.
+mybox  me   100.64.0.10
+server ?    100.64.0.11

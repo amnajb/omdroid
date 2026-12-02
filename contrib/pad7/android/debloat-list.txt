@@ -1,0 +1,18 @@
+# Xiaomi telemetry / ads
+com.miui.analytics
+com.miui.msa.global
+com.miui.daemon
+com.miui.bugreport
+com.xiaomi.mtb
+com.xiaomi.discover
+com.google.android.feedback
+# Ad-carrying Xiaomi apps with standard replacements
+com.mi.globalbrowser
+com.miui.player
+com.miui.videoplayer
+# Preloaded third-party apps (installed by the ROM at first boot)
+com.booking
+com.booking.aidprovider
+com.linkedin.android
+com.ss.android.ugc.trill
+com.oakever.tiletrip

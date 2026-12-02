@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Boxes
+Comment=Open SSH sessions to your Linux boxes (persistent tmux, auto-reconnect)
+Exec=sh -c 'omarchy-launch-terminal "$HOME/.local/bin/boxes"'
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;Network;
