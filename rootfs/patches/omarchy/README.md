@@ -26,6 +26,21 @@ The patch retains the upstream 4.6 UI and command behavior while adapting:
   while loading from the APK's fixed `/usr/share/omarchy` installation path.
 - Initial wallpaper path reuse under PRoot: consume the launcher's resolved
   path once; later service creation and plugin reload resolve the current link.
+- Theme switching under PRoot and the software scene graph
+  (`0006-theme-switching-under-proot.patch`). Quickshell runs with
+  `QT_QUICK_BACKEND=software`, which draws neither item layers nor shader
+  effects: the theme and background pickers showed empty frames because each
+  preview sat in a masked layer, and the wallpaper reveal hid the incoming
+  image. There the picker draws plain clipped cards and the wallpaper changes
+  in one step. `omarchy-theme-set` stages the wallpapers bundled in
+  `/etc/phoshdroid/backgrounds` for a theme that would otherwise have none
+  (the payload has no `omarchy-themes-backgrounds`), takes no hard-linked
+  wallpaper snapshots (link2symlink rewrote the owner's files), skips the
+  intro, OWE and keyboard-backlight probes, and writes the browser colour
+  policy in place instead of through pkexec. `omarchy-theme-bg-generate`
+  names the Omarchy font by file when fontconfig does not list it.
+  `/etc/phoshdroid/complete/bin/omdroid-theme-backgrounds` installs the
+  built-in themes' real stills into the owner's background directory.
 
 The older runtime adaptations originate in BlackFireAlex/omarchy-android
 v0.1.1 (MIT; see `LICENSE.android`). They are rebased here onto 4.6 rather than

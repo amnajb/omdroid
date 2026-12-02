@@ -1,0 +1,66 @@
+#!/bin/bash
+# omdroid-theme-backgrounds [--archive <file>]
+#
+# Install the stills of Omarchy's built-in themes for the guest owner.
+#
+# Omarchy ships them in the omarchy-themes-backgrounds package, which the
+# pinned desktop payload does not carry (80 MB). Without them every built-in
+# theme falls back to the eight wallpapers bundled in /etc/phoshdroid/backgrounds.
+# This fetches the pinned archive below, checks it, and copies <theme>/<name>
+# to ~/.config/omarchy/backgrounds/<theme>/<name>: the owner's own background
+# directory, which omarchy-theme-set reads without copying anything on a
+# switch and which an APK update never replaces. A file already there is kept.
+#
+# --archive uses an already downloaded copy of the same pinned archive.
+# Exit 0 when every theme directory was installed, 1 otherwise.
+
+set -euo pipefail
+
+COMMIT=9296ce85bd77913e15ec20176d72e6d57d698295
+SHA256=3ff444c75b86e9305912bf62104c8f2350716240e36abc6fa6d6028262d4d473
+URL="https://codeload.github.com/omacom/omarchy-themes-backgrounds/tar.gz/$COMMIT"
+DEST="${OMDROID_THEME_BACKGROUNDS_DEST:-$HOME/.config/omarchy/backgrounds}"
+
+archive=""
+if [[ ${1:-} == "--archive" ]]; then
+  archive=${2:?Usage: omdroid-theme-backgrounds [--archive <file>]}
+elif (( $# > 0 )); then
+  echo "Usage: omdroid-theme-backgrounds [--archive <file>]" >&2
+  exit 1
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+if [[ -z $archive ]]; then
+  archive="$work/backgrounds.tar.gz"
+  echo "Downloading the theme backgrounds (80 MB)..."
+  curl --fail --location --retry 3 --progress-bar "$URL" -o "$archive"
+fi
+
+if [[ $(sha256sum "$archive" | cut -d ' ' -f 1) != "$SHA256" ]]; then
+  echo "omdroid-theme-backgrounds: checksum mismatch for $archive" >&2
+  exit 1
+fi
+
+tar -xzf "$archive" -C "$work"
+tree="$work/omarchy-themes-backgrounds-$COMMIT"
+
+installed=0
+shopt -s nullglob
+for theme_dir in "$tree"/*/; do
+  theme=${theme_dir%/}
+  theme=${theme##*/}
+  mkdir -p "$DEST/$theme"
+  for still in "$theme_dir"*; do
+    [[ -f $still && ! -L $still ]] || continue
+    name=${still##*/}
+    [[ -e $DEST/$theme/$name || -L $DEST/$theme/$name ]] && continue
+    # Plain copy and rename: a hard link under PRoot turns the source into a symlink.
+    cp -- "$still" "$DEST/$theme/.$name.tmp.$$"
+    mv -f -- "$DEST/$theme/.$name.tmp.$$" "$DEST/$theme/$name"
+    installed=$((installed + 1))
+  done
+done
+
+echo "Installed $installed background(s) into $DEST"
