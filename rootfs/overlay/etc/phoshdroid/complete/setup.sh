@@ -133,6 +133,15 @@ else
     [ "$(readlink "$BIN/xdg-terminal-exec" 2> /dev/null)" = "$D/bin/xdg-terminal-exec" ] && { rm -f "$BIN/xdg-terminal-exec" || setup_failed=1; }
 fi
 
+# omasnap: Omarchy 4.6 takes every screenshot through it and no ARM repository carries it.
+# The stand-in (grim and slurp) is linked only while no real one is installed.
+if [ ! -x "${OMDROID_COMPLETE_REAL_OMASNAP:-/usr/bin/omasnap}" ]; then
+    link_ours omasnap "$D/bin/omasnap"
+    say "capture: omasnap stand-in takes screenshots with grim and slurp"
+else
+    [ "$(readlink "$BIN/omasnap" 2> /dev/null)" = "$D/bin/omasnap" ] && { rm -f "$BIN/omasnap" || setup_failed=1; }
+fi
+
 # omarchy-default-terminal: the palette's GUARD_READERS runs it bare and expects the
 # default terminal name on stdout, but in Omarchy 4.6.0-rc1 bare calls fall back to
 # xdg-terminal-exec --print-id (which our shim runs as foot) when xdg-terminals.list is

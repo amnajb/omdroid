@@ -35,7 +35,11 @@ export OMARCHY_OUTPUT_WIDTH OMARCHY_OUTPUT_HEIGHT OMARCHY_REFRESH_MHZ OMARCHY_SC
 
 # The /opt builds are the Android-patched ones (KGSL buffer path); the /usr
 # copies are stock Arch builds and must never come first.
-export PATH=/opt/omarchy-android/hyprland/bin:/usr/local/sbin:/usr/local/bin:$OMARCHY_PATH/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# The owner's own tools come last, as Omarchy's login profile orders them, so the image's
+# binaries and the /usr/local/bin wrappers keep precedence. Without these two the menu, the
+# key bindings and the agents panel cannot see nvim, mise's node, or the coding agents that
+# live in ~/.local/bin, although every terminal can.
+export PATH=/opt/omarchy-android/hyprland/bin:/usr/local/sbin:/usr/local/bin:$OMARCHY_PATH/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/.local/bin:$HOME/.local/share/mise/shims
 export XDG_DATA_DIRS=/opt/omarchy-android/hyprland/share:/usr/local/share:/usr/share
 # The newer official package avoids Python imports during login initialization.
 # Apply the bundled upgrade once, before the first session login shell.

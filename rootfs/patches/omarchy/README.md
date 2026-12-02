@@ -41,6 +41,24 @@ The patch retains the upstream 4.6 UI and command behavior while adapting:
   names the Omarchy font by file when fontconfig does not list it.
   `/etc/phoshdroid/complete/bin/omdroid-theme-backgrounds` installs the
   built-in themes' real stills into the owner's background directory.
+- Faster theme switches under PRoot
+  (`0007-faster-theme-switch-under-proot.patch`). One single-threaded PRoot
+  traces every guest process, so a switch costs roughly what it starts:
+  about 20 ms per process and 85 ms per `pgrep`/`pkill` scan of `/proc`. On
+  the Pad 7 `omarchy-theme-set` went from about 2.0 s to about 1.1 s with the
+  same rendered theme files. Under `OMARCHY_PROOT=1` it reads `/proc` once in
+  the shell and starts no reload for a program that is not running (kitty,
+  ghostty, btop, opencode, helix, hunk); applies the theme's border colors
+  with `hyprctl eval` before the shell transition and leaves the full
+  `hyprctl reload`, which stalls the compositor for about half a second, to
+  the deferred batch; starts the foot retint alongside the shell transition;
+  and draws the icon set in the deferred batch instead of waiting on it.
+  Independent of PRoot, `omarchy-theme-set-foot` finds terminals, children
+  and their ptys in one pass over `/proc` on kernels without
+  `CONFIG_PROC_CHILDREN` (Android's) instead of a `pgrep -P` and a `readlink`
+  per terminal, `omarchy-theme-color --all` sorts through a pipe instead of a
+  temporary file, `omarchy-theme-set-templates` keeps its scratch files in one
+  directory, and the theme name is normalised without `sed` and `tr`.
 
 The older runtime adaptations originate in BlackFireAlex/omarchy-android
 v0.1.1 (MIT; see `LICENSE.android`). They are rebased here onto 4.6 rather than

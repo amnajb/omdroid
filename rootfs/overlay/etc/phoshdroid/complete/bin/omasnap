@@ -1,0 +1,120 @@
+#!/bin/bash
+# omasnap for the Omdroid guest: screenshots with grim and slurp.
+#
+# Omarchy 4.6 hands every screenshot (PRINT, SUPER+CTRL+ALT+C, Trigger > Capture >
+# Screenshot, `omarchy screenshot`) to omasnap, its own capture tool. No Arch Linux ARM
+# repository carries it, so each of those ended in "exec: omasnap: not found" and nothing
+# happened. This stand-in covers what omarchy-capture-screenshot asks for with the tools the
+# guest already has. complete/setup.sh links it to /usr/local/bin/omasnap, and only while no
+# real omasnap is installed.
+#
+#   omasnap [region|windows|fullscreen|scroll] [--copy] [--save] [--notify] [--editor=...]
+#
+# With no mode: drag for a region, tap a window to take it, tap open desktop for the whole
+# screen. A second call while the picker is up dismisses it, as upstream does. With neither
+# --copy nor --save the shot is saved and copied. --editor opens satty when it is installed.
+# The annotation overlay, scrolling capture and the frozen frame are upstream-only.
+set -u
+
+mode="" copy=0 save=0 notify=0 editor=0
+for arg in "$@"; do
+    case "$arg" in
+        region | windows | window | fullscreen | output | scroll) mode=$arg ;;
+        --copy) copy=1 ;;
+        --save) save=1 ;;
+        --notify) notify=1 ;;
+        --editor | --editor=*) editor=1 ;;
+        -h | --help)
+            sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+    esac
+done
+(( copy || save )) || copy=1 save=1
+
+lock=${XDG_RUNTIME_DIR:-/tmp}/omdroid-omasnap.pid
+if [[ -r $lock ]] && read -r pid <"$lock" && [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
+    # The picker is up: this call dismisses it.
+    pkill -P "$pid" -x slurp 2>/dev/null
+    kill "$pid" 2>/dev/null
+    rm -f "$lock"
+    exit 0
+fi
+echo $$ >"$lock"
+trap 'rm -f "$lock"' EXIT
+
+fail() {
+    (( notify )) && notify-send -u normal "Screenshot" "$1" 2>/dev/null
+    echo "omasnap: $1" >&2
+    exit 1
+}
+
+command -v grim >/dev/null || fail "grim is not installed"
+
+# Visible windows of the active workspace, as slurp boxes.
+window_boxes() {
+    local workspace
+    workspace=$(hyprctl -j activeworkspace 2>/dev/null | jq -r '.id' 2>/dev/null) || return 0
+    hyprctl -j clients 2>/dev/null |
+        jq -r --argjson ws "${workspace:-0}" \
+            '.[] | select(.workspace.id == $ws and .mapped and (.hidden | not))
+             | "\(.at[0]),\(.at[1]) \(.size[0])x\(.size[1]) \(.title | gsub("[\n\r]"; " "))"' 2>/dev/null
+}
+
+geometry="" label=""
+case "$mode" in
+    fullscreen | output) ;;
+    windows | window)
+        command -v slurp >/dev/null || fail "slurp is not installed"
+        selection=$(window_boxes | slurp -r -f '%x,%y %wx%h %l') || exit 0
+        ;;
+    *)
+        command -v slurp >/dev/null || fail "slurp is not installed"
+        selection=$(window_boxes | slurp -o -f '%x,%y %wx%h %l') || exit 0
+        ;;
+esac
+if [[ -n ${selection:-} ]]; then
+    read -r position size label <<<"$selection"
+    geometry="$position $size"
+    # Let the picker's own surface leave the screen before the capture.
+    sleep 0.15
+fi
+
+if (( save )); then
+    dir=${OMASNAP_SCREENSHOT_DIR:-${OMARCHY_SCREENSHOT_DIR:-${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots}}
+    mkdir -p "$dir" || fail "cannot create $dir"
+else
+    dir=${XDG_RUNTIME_DIR:-/tmp}
+fi
+name="screenshot-$(date +%Y-%m-%d_%H-%M-%S)"
+suffix=$(printf '%s' "${label:-}" | tr -c 'A-Za-z0-9._-' '-' | sed 's/--*/-/g; s/^-//; s/-$//' | cut -c1-40)
+[[ -n $suffix ]] && name+="-${suffix,,}"
+file="$dir/$name.png"
+
+if [[ -n $geometry ]]; then
+    grim -g "$geometry" "$file" || fail "capture failed"
+else
+    grim "$file" || fail "capture failed"
+fi
+
+if (( editor )) && command -v satty >/dev/null; then
+    satty --filename "$file" --output-filename "$file" --copy-command wl-copy --early-exit
+fi
+
+if (( copy )) && command -v wl-copy >/dev/null; then
+    wl-copy --type image/png <"$file" >/dev/null 2>&1
+fi
+
+if (( notify )); then
+    if (( save && copy )); then
+        body="Saved to ${file/#$HOME/\~} and copied"
+    elif (( save )); then
+        body="Saved to ${file/#$HOME/\~}"
+    else
+        body="Copied to the clipboard"
+    fi
+    notify-send -u low -i "$file" "Screenshot" "$body" 2>/dev/null
+fi
+
+(( save )) || rm -f "$file"
+exit 0
