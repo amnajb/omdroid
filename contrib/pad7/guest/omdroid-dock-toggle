@@ -1,0 +1,24 @@
+#!/bin/bash
+# omdroid-dock-toggle — Super+D: turn Omarchy's dock off, or back on in the mode it had.
+#   omdroid-dock-toggle          toggle off <-> last mode (default: hidden = autohide at the edge)
+#   omdroid-dock-toggle cycle    off -> hidden -> first-app -> always -> off
+set -uo pipefail
+state=${XDG_STATE_HOME:-$HOME/.local/state}/omdroid/dock-last-mode
+mkdir -p "${state%/*}"
+cur=$(omarchy-dock visibility 2>/dev/null || echo first-app)
+
+if [[ ${1:-} == cycle ]]; then
+  case $cur in off) next=hidden ;; hidden) next=first-app ;; first-app) next=always ;; *) next=off ;; esac
+elif [[ $cur == off ]]; then
+  next=$(cat "$state" 2>/dev/null || echo hidden)
+  [[ $next =~ ^(always|first-app|hidden)$ ]] || next=hidden
+else
+  echo "$cur" > "$state"; next=off
+fi
+
+omarchy-dock visibility "$next" >/dev/null
+case $next in
+  off) msg="Dock off" ;; hidden) msg="Dock: auto-hide (push the pointer to its edge)" ;;
+  first-app) msg="Dock: shown until a window opens" ;; always) msg="Dock: always shown" ;;
+esac
+notify-send -a Dock -t 1500 "$msg" "Super+D toggles · Super+Shift+Alt+D cycles modes" 2>/dev/null || true
