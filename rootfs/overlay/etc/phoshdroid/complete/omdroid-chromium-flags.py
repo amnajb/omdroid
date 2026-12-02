@@ -62,6 +62,11 @@ def block(wayland: bool) -> list[str]:
         "--no-sandbox",
         "--disable-dev-shm-usage",
         "--password-store=basic",
+        # --no-sandbox / --disable-gpu-sandbox are required here, and Chromium answers them
+        # with a yellow "unsupported command-line flag … stability and security will suffer"
+        # bar on every window. --test-type is the switch that suppresses that bad-flags bar;
+        # it does not change sandboxing, rendering or profiles.
+        "--test-type",
     ]
     if wayland:
         lines.insert(1, "# --ozone-platform=wayland: this file's x11 lines are parked below.")
