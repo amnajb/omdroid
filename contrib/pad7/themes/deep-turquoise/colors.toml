@@ -1,0 +1,36 @@
+# Deep Turquoise -- black with turquoise accents.
+# Palette after BlackTurq by HANCORE (MIT), see README.md.
+mode = "dark"
+
+accent = "#8FECD5"
+selection = "#182826"
+muted = "#647f7f"
+
+background = "#0a0a0a"
+dark_background = "#080909"
+darker_background = "#050807"
+lighter_background = "#14201e"
+
+foreground = "#c8dcdc"
+dark_foreground = "#aabab6"
+light_foreground = "#d2e4e2"
+bright_foreground = "#e4f2f0"
+
+hyprland_active_border = "rgba(8FECD5ee) rgba(8FECD5ee) rgba(0a0a0aee) 90deg"
+hyprland_inactive_border = "rgb(272b30)"
+
+red = "#D35F5F"
+yellow = "#A9D1D7"
+orange = "#ff8a4d"
+green = "#8FECD5"
+cyan = "#63c9c4"
+blue = "#ADF0E9"
+magenta = "#8ea3bf"
+brown = "#7fa8a0"
+
+bright_red = "#ff6a6a"
+bright_yellow = "#c9e6ea"
+bright_green = "#b4f5e4"
+bright_cyan = "#8fe0dc"
+bright_blue = "#cbf6f2"
+bright_magenta = "#b3c3d9"

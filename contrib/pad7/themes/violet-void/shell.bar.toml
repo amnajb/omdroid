@@ -1,0 +1,8 @@
+# Lavender bar text on the void.
+background       = "#05010C"
+background-alpha = 1.0
+text             = "#CBA6F7"
+active           = "#F07178"
+scale-with-font  = true
+size-horizontal  = 26
+size-vertical    = 28

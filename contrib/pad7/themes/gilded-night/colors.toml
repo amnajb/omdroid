@@ -1,0 +1,36 @@
+# Gilded Night -- near-black with cream text, amber highlights and one red.
+# Palette after Aamis by vyrx-dev (MIT), see README.md.
+mode = "dark"
+
+accent = "#e2be8a"
+selection = "#3a3128"
+muted = "#706a6a"
+
+background = "#0f0f0f"
+dark_background = "#0c0c0c"
+darker_background = "#0a0a0a"
+lighter_background = "#1c1a18"
+
+foreground = "#eadccc"
+dark_foreground = "#a3978a"
+light_foreground = "#efe4d6"
+bright_foreground = "#f6efe4"
+
+hyprland_active_border = "rgba(e2be8aee) rgba(706a6aee) 45deg"
+hyprland_inactive_border = "rgba(3a3128cc)"
+
+red = "#e25d6c"
+yellow = "#f4bb54"
+orange = "#e0914a"
+green = "#cea37f"
+cyan = "#e8ab3b"
+blue = "#e2be8a"
+magenta = "#ede4c8"
+brown = "#8a6a4a"
+
+bright_red = "#e9838f"
+bright_yellow = "#edb95a"
+bright_green = "#dcb898"
+bright_cyan = "#ecb95c"
+bright_blue = "#eacea7"
+bright_magenta = "#f4eeda"
