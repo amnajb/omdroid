@@ -1,0 +1,110 @@
+#!/bin/bash
+# cliamp for the Omdroid guest: install on first use, then hand over to it.
+#
+# Omarchy ships cliamp (the Winamp-style terminal music player) as a package, binds it to
+# SUPER+SHIFT+ALT+M and pins it to the dock. No Arch Linux ARM repository carries it and the
+# Omdroid image dropped it, so the binding, the dock tile and the launcher row opened nothing.
+# audio/session-start.sh links this file to /usr/local/bin/cliamp; the first call fetches the
+# upstream linux-arm64 release binary (pinned version and SHA-256) into ~/.local/bin and every
+# call after that execs it. `cliamp upgrade` then keeps that copy current by itself.
+#
+# cliamp plays through ALSA. The guest's sound server is the host PulseAudio (AAudio sink),
+# so it also needs the ALSA pulse plugin (alsa-plugins) and /etc/asound.conf, which
+# session-start.sh writes once the plugin exists. playerctl makes Omarchy's media-key
+# bindings and the shell's player controls work with cliamp's MPRIS interface. Both are leaf
+# packages; they are installed only when the transaction would add exactly those packages
+# and touch nothing already installed (the desktop's Hyprland/Mesa are pinned builds).
+set -u
+
+VERSION=v2.5.0
+SHA256=e470739537ae06b3055db2ad94335f88a617dca14e2865e613cd225f55157daf
+URL=https://github.com/bjarneo/cliamp/releases/download/$VERSION/cliamp-linux-arm64
+REAL=${OMDROID_CLIAMP_BIN:-$HOME/.local/bin/cliamp}
+HOOK=${OMDROID_AUDIO_HOOK:-/etc/phoshdroid/audio/session-start.sh}
+CONFIG_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/cliamp
+
+say() { printf 'cliamp: %s\n' "$*" >&2; }
+
+install_binary() {
+    local tmp
+    mkdir -p "$(dirname "$REAL")" || return 1
+    tmp=$(mktemp "$REAL.XXXXXX") || return 1
+    say "first run: downloading cliamp $VERSION (about 70 MB)"
+    if ! curl -fL --retry 3 --progress-bar "$URL" -o "$tmp"; then
+        rm -f "$tmp"; say "download failed: $URL"; return 1
+    fi
+    if ! printf '%s  %s\n' "$SHA256" "$tmp" | sha256sum --check --status; then
+        rm -f "$tmp"; say "checksum mismatch, nothing installed"; return 1
+    fi
+    chmod 755 "$tmp" && mv -f "$tmp" "$REAL"
+}
+
+# Leaf packages only: every line pacman would fetch must be one of the packages asked for.
+install_leaf_packages() {
+    local want=() plan pkg line name
+    for pkg in "$@"; do pacman -Qq "$pkg" > /dev/null 2>&1 || want+=("$pkg"); done
+    [ ${#want[@]} -eq 0 ] && return 0
+    plan=$(pacman -S --print --print-format '%n' --needed "${want[@]}" 2> /dev/null) || {
+        say "skipped ${want[*]}: not in the synced package databases (run: sudo pacman -Sy)"; return 1; }
+    while read -r name; do
+        [ -n "$name" ] || continue
+        case " ${want[*]} " in *" $name "*) ;; *)
+            say "skipped ${want[*]}: the transaction would also touch $name"; return 1 ;;
+        esac
+    done <<< "$plan"
+    say "installing ${want[*]}"
+    sudo -n pacman -S --needed --noconfirm "${want[@]}" > /tmp/omdroid-cliamp-pacman.log 2>&1 || {
+        say "pacman failed, see /tmp/omdroid-cliamp-pacman.log"; return 1; }
+}
+
+write_defaults() {
+    mkdir -p "$CONFIG_DIR" "$HOME/Music" 2> /dev/null
+    if [ ! -e "$CONFIG_DIR/config.toml" ]; then
+        # theme "default" = the terminal's own palette, so cliamp follows the Omarchy theme
+        # through foot instead of carrying a second theme setting.
+        cat > "$CONFIG_DIR/config.toml" << 'EOF'
+# Written once by Omdroid (/etc/phoshdroid/audio/omdroid-cliamp); yours to edit.
+# All options: https://github.com/bjarneo/cliamp/blob/main/docs/configuration.md
+theme = "default"
+initial_directory = "~/Music"
+visualizer = "Bars"
+EOF
+    fi
+    if [ ! -e "$CONFIG_DIR/radios.toml" ]; then
+        cat > "$CONFIG_DIR/radios.toml" << 'EOF'
+# Extra stations for the Radio provider (press R in cliamp for the full directory).
+[[station]]
+name = "SomaFM Groove Salad"
+url = "https://ice1.somafm.com/groovesalad-128-mp3"
+
+[[station]]
+name = "SomaFM Drone Zone"
+url = "https://ice1.somafm.com/dronezone-128-mp3"
+
+[[station]]
+name = "SomaFM DEF CON Radio"
+url = "https://ice1.somafm.com/defcon-128-mp3"
+EOF
+    fi
+}
+
+setup() {
+    [ -x "$REAL" ] || install_binary || return 1
+    install_leaf_packages alsa-plugins playerctl
+    [ -f "$HOOK" ] && bash "$HOOK" > /dev/null 2>&1
+    write_defaults
+    if [ ! -e /usr/lib/alsa-lib/libasound_module_pcm_pulse.so ]; then
+        say "no ALSA pulse plugin: cliamp will start but stay silent (sudo pacman -S alsa-plugins)"
+    fi
+    return 0
+}
+
+if [ "${1:-}" = "--omdroid-setup" ]; then
+    setup; exit $?
+fi
+if [ ! -x "$REAL" ] || [ ! -e "$CONFIG_DIR/config.toml" ] ||
+    [ ! -e /usr/lib/alsa-lib/libasound_module_pcm_pulse.so ]; then
+    setup || { say "setup failed"; [ -t 0 ] && read -r -n 1 -p "Press a key to close" _; exit 1; }
+fi
+export PULSE_SERVER=${PULSE_SERVER:-tcp:127.0.0.1:4715}
+exec "$REAL" "$@"
