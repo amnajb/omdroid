@@ -31,8 +31,15 @@ def candidates():
     socks.sort(reverse=True)
     if not socks:
         return []
-    newest_pid = socks[0][1].split("-")[1]
-    return [p for _, p in socks if p.split("-")[1] == newest_pid]
+    # Newest proot instance first, but keep every instance: the root broker (pacman's
+    # gpg-agent), codex and other guests bind proot-<pid>-* sockets too, and the newest
+    # of those is not necessarily the session. main() probes each with j/version.
+    order = []
+    for _, p in socks:
+        pid = p.split("-")[1]
+        if pid not in order:
+            order.append(pid)
+    return [p for pid in order for _, p in socks if p.split("-")[1] == pid]
 
 
 def ask(path, req, timeout=4.0):
@@ -67,7 +74,8 @@ def main():
     ctl = None
     for p in socks:
         try:
-            if ask(p, "j/version", 2.0).strip():
+            # Hyprland answers JSON; another daemon on a proot-* socket may answer too.
+            if ask(p, "j/version", 2.0).lstrip().startswith("{"):
                 ctl = p
                 break
         except (OSError, socket.timeout):
