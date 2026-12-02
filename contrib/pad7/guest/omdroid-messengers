@@ -1,0 +1,54 @@
+#!/bin/bash
+# omdroid-messengers — keep messaging web apps running in a hidden Hyprland workspace
+# ("special:messages", toggled with Super+Shift+M) so their notifications reach Omarchy's
+# top-right toasts on every workspace, even when you never open them.
+#
+#   omdroid-messengers start    launch missing ones and park them (autostart.lua runs this)
+#   omdroid-messengers park     move already-open messenger windows into the hidden workspace
+#
+# Each entry: <window-class substring>|<web app URL>|<only-if path exists (optional)>
+set -u
+EXT=ophjlpahpchlmihnnnihgmmeilfjmjjc
+APPS=(
+  "chat.google.com|https://chat.google.com/|"
+  "$EXT|chrome-extension://$EXT/index.html|$HOME/.config/chromium/Default/Extensions/$EXT"
+)
+WS=special:messages
+
+addr_of() { # first window address whose class contains $1
+  hyprctl clients -j 2>/dev/null | python3 -c '
+import json,sys
+k=sys.argv[1]
+for c in json.load(sys.stdin):
+    if k in c["class"]:
+        print(c["address"]); break' "$1"
+}
+
+park() { # every window of that app not already parked (an extension can open more than one)
+  local a
+  for a in $(hyprctl clients -j 2>/dev/null | python3 -c '
+import json,sys
+k,ws=sys.argv[1],sys.argv[2]
+for c in json.load(sys.stdin):
+    if k in c["class"] and c["workspace"]["name"]!=ws:
+        print(c["address"])' "$1" "$WS"); do
+    hyprctl dispatch "hl.dsp.window.move({ workspace = \"$WS\", follow = false, window = \"address:$a\" })" >/dev/null
+  done
+}
+
+case ${1:-start} in
+  start)
+    sleep "${OMDROID_MESSENGERS_DELAY:-20}"   # let the shell and notification service come up first
+    for e in "${APPS[@]}"; do
+      IFS='|' read -r key url need <<<"$e"
+      [ -n "$need" ] && [ ! -e "$need" ] && continue
+      if [ -z "$(addr_of "$key")" ]; then
+        omarchy-launch-webapp "$url" >/dev/null 2>&1 &
+        for _ in $(seq 1 60); do sleep 1; [ -n "$(addr_of "$key")" ] && break; done
+      fi
+      park "$key"
+    done ;;
+  park)
+    for e in "${APPS[@]}"; do IFS='|' read -r key _ _ <<<"$e"; park "$key"; done ;;
+  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
