@@ -3,15 +3,24 @@
 #
 #   boxes                 pick one or more boxes (fzf, Tab to multi-select); each opens in its
 #                         own tiled terminal, attached to a persistent remote tmux session
-#   boxes <name>...       open those boxes directly
+#   boxes <name>...       open those boxes directly (name:session attaches that tmux session)
 #   boxes -a              open every box with a user set
 #   boxes ls              list boxes, users, and whether port 22 answers
 #   boxes add <name> <user> [ip|host]   add/update a box (default address: tailnet IP)
 #   boxes key <name>      copy this tablet's SSH key to the box (asks for the password once)
 #   boxes rm <name>
+#   boxes hooks install <name>|--local [--precmd]
+#                         set up "prompt finished" alerts on a box (or on this tablet):
+#                         Claude Code hooks + codex notify + tmux passthrough, merged into the
+#                         existing configs (backed up first). --precmd also announces shell
+#                         commands that ran longer than 30 s. A toast appears top-right when
+#                         an agent in another window finishes or needs input; click = jump.
+#   boxes hooks status|test|uninstall <name>|--local
+#   boxes hooks mode <name> osc|tcp   switch a box to the TCP fallback route (see README)
 #
-# Sessions survive the tablet sleeping or Wi-Fi dropping: the remote side runs inside
-# `tmux new -A -s $BOXES_SESSION` (default "main") and the local side reconnects by itself.
+# Each window attaches one of the box's OWN tmux sessions (picker when there are several;
+# never a tmux inside a tmux) and reconnects by itself after sleep or Wi-Fi drops.
+# BOXES_TMUX=off gives a plain shell instead.
 # (No SSH multiplexing: ControlMaster sockets do not work under proot.)
 set -uo pipefail
 BIN=$(dirname "$(readlink -f "$0")")
@@ -40,12 +49,12 @@ field(){ awk -v n="$1" -v f="$2" '$1==n{print $f; exit}' "$HOSTS"; }
 
 ready(){ awk '!/^#/ && NF>=3 && $2!="?"{print $1}' "$HOSTS"; }
 
-open_box(){ # one tiled terminal per box
-  local b=$1
+open_box(){ # one tiled terminal per box; "box:session" attaches that tmux session
+  local b=${1%%:*} sess=; [[ $1 == *:* ]] && sess=${1#*:}
   [[ -n $(field "$b" 1) ]] || { echo "boxes: unknown box '$b' (boxes add $b <user>)" >&2; return 1; }
   [[ $(field "$b" 2) != "?" ]] || { echo "boxes: set a user first: boxes add $b <user>" >&2; return 1; }
   # setsid -f: own session at once, so closing the picker's terminal can't take it down
-  OMARCHY_PROOT=1 setsid -f omarchy-launch-terminal "$BIN/boxes-attach" "$b" </dev/null >/dev/null 2>&1
+  OMARCHY_PROOT=1 setsid -f omarchy-launch-terminal "$BIN/boxes-attach" "$b" $sess </dev/null >/dev/null 2>&1
 }
 
 pick(){
@@ -53,6 +62,49 @@ pick(){
   awk '!/^#/ && NF>=3{printf "%-38s %-10s %s\n",$1,($2=="?"?"(no user)":$2),$3}' "$HOSTS" |
     fzf --multi --reverse --height=100% --prompt='box> ' \
         --header='Enter: open  Tab: multi-select  Esc: cancel' | awk '{print $1}'
+}
+
+RPATH='PATH=$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH'
+
+hooks(){ # alerts when an agent/command on a box finishes: see boxes-hook, boxes-toast
+  local sub=${1:-} b=${2:-}; shift 2 2>/dev/null || true
+  local hook=$BIN/boxes-hook
+  [[ -f $hook ]] || die "boxes-hook not found next to boxes"
+  [[ -n $b ]] || die "usage: boxes hooks install|status|test|uninstall <name>|--local   |   boxes hooks mode <name> osc|tcp"
+  if [[ $b == --local ]]; then
+    case $sub in
+      install) python3 "$hook" install --name "${BOXES_LOCAL_NAME:-tablet}" --no-tmux "$@" ;;
+      status|test|uninstall) python3 "$hook" "$sub" ;;
+      *) die "unknown: boxes hooks $sub --local" ;;
+    esac
+    return
+  fi
+  [[ -n $(field "$b" 1) ]] || die "unknown box '$b'"
+  case $sub in
+    install)
+      ssh "$b" "$RPATH; command -v python3 >/dev/null" || die "$b: python3 is needed on the box (or it is unreachable)"
+      ssh "$b" 'mkdir -p ~/.local/bin && cat > ~/.local/bin/boxes-hook.new && chmod 755 ~/.local/bin/boxes-hook.new && mv ~/.local/bin/boxes-hook.new ~/.local/bin/boxes-hook' < "$hook" ||
+        die "could not copy boxes-hook to $b"
+      local extra="" a
+      for a in "$@"; do case $a in --precmd|--no-claude|--no-codex|--no-tmux) extra+=" $a" ;; esac; done
+      ssh "$b" "$RPATH; ~/.local/bin/boxes-hook install --name '$b'$extra" ;;
+    status|uninstall)
+      ssh "$b" "$RPATH; ~/.local/bin/boxes-hook $sub" ;;
+    test) # fire a test alert from the first pane of the box's tmux session
+      ssh "$b" "$RPATH; s='${BOXES_SESSION:-main}'"'; p=$(tmux list-panes -t "$s" -F "#{pane_id}" 2>/dev/null | head -1)
+        [ -n "$p" ] || { echo "no tmux session \"$s\" on this box: open it first (boxes '"$b"')"; exit 1; }
+        TMUX="$(tmux display-message -p -t "$p" "#{socket_path},#{pid},0")" TMUX_PANE="$p" ~/.local/bin/boxes-hook test' ;;
+    mode)
+      local m=${1:-}; [[ $m == osc || $m == tcp ]] || die "usage: boxes hooks mode <name> osc|tcp"
+      ssh "$b" 'mkdir -p ~/.config/boxes; f=~/.config/boxes/hook.conf; touch $f; grep -v "^mode=" $f > $f.tmp; echo "mode='"$m"'" >> $f.tmp; mv $f.tmp $f' || die "could not reach $b"
+      if [[ $m == tcp ]]; then
+        touch "$CONF/notify-tcp"
+        echo "$b now sends alerts over a forwarded port. Reopen its window (boxes $b) to add the forward."
+      else
+        echo "$b is back on the escape-sequence route."
+      fi ;;
+    *) die "unknown: boxes hooks $sub" ;;
+  esac
 }
 
 case ${1:-} in
@@ -80,6 +132,7 @@ case ${1:-} in
     [[ -f ~/.ssh/id_ed25519 ]] || ssh-keygen -t ed25519 -N "" -C "omdroid-pad7" -f ~/.ssh/id_ed25519
     ssh-copy-id -o ControlMaster=no -i ~/.ssh/id_ed25519.pub "$2" ;;
   render) render ;;
-  -h|--help|help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' ;;
+  hooks) shift; hooks "$@" ;;
+  -h|--help|help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) for b in "$@"; do open_box "$b"; done ;;
 esac

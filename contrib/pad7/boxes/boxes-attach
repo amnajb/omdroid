@@ -1,15 +1,47 @@
 #!/bin/bash
-# boxes-attach <box> [session] — SSH into a box and attach its persistent tmux session,
-# reconnecting automatically when the link drops (tablet sleep, Wi-Fi change, roaming).
-# A clean exit (you detach with prefix+d or exit the shell) ends the loop.
+# boxes-attach <box> [session] — SSH into a box and attach one of ITS OWN tmux sessions
+# directly (never a tmux inside a tmux), reconnecting automatically when the link drops.
+#
+#   no session given   the box's tmux sessions are listed: one → attach it, several → pick
+#                      with fzf (or "+ new"), none → create "main"
+#   session given      attach it, creating it if missing (boxes n100:mp3)
+#   BOXES_TMUX=off     plain login shell, no tmux at all
+#
+# Inside, switch sessions with tmux's own prefix+s; detach (prefix+d) or exit ends the loop.
 b=${1:?usage: boxes-attach <box> [session]}
-s=${2:-${BOXES_SESSION:-main}}
+s=${2:-${BOXES_SESSION:-}}
 printf '\033]0;box: %s\007' "$b"
-remote="PATH=\$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:\$PATH; command -v tmux >/dev/null 2>&1 && exec tmux new -A -s '$s' || exec \${SHELL:-bash} -l"
+P='PATH=$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH'
+
+pick_session() {
+  local list
+  list=$(TERM=xterm-256color ssh -o BatchMode=yes "$b" "$P; tmux ls -F '#{session_name}  (#{session_windows} win#{?session_attached, · attached,})' 2>/dev/null") || return 1
+  case $(printf '%s\n' "$list" | grep -c .) in
+    0) echo main ;;
+    1) printf '%s\n' "$list" | awk '{print $1}' ;;
+    *) { printf '%s\n' "$list"; echo "+ new session"; } |
+         fzf --reverse --height=100% --prompt="$b tmux> " --header='Enter: attach  Esc: first session' |
+         awk '{print ($1=="+") ? "+" : $1}' ;;
+  esac
+}
+
+remote_cmd() {
+  if [[ ${BOXES_TMUX:-on} == off ]]; then echo "exec \${SHELL:-bash} -l"; return; fi
+  # -A: attach if it exists, else create — so a reconnect always lands in the same session.
+  echo "$P; command -v tmux >/dev/null 2>&1 && exec tmux new -A -s '$1' || exec \${SHELL:-bash} -l"
+}
+
+if [[ -z $s && ${BOXES_TMUX:-on} != off ]]; then
+  s=$(pick_session) || s=main
+  if [[ $s == "+" ]]; then read -r -p "new session name: " s; fi
+  [[ -n $s ]] || s=main
+fi
+printf '\033]0;box: %s%s\007' "$b" "${s:+ · $s}"
+
 tries=0
 while :; do
   start=$SECONDS
-  TERM=xterm-256color ssh -t "$b" "$remote"   # foot TERM is unknown on most servers
+  TERM=xterm-256color ssh -t "$b" "$(remote_cmd "$s")"   # foot's TERM is unknown on most servers
   rc=$?
   [[ $rc -eq 0 ]] && exit 0                       # detached or logged out on purpose
   (( SECONDS - start > 30 )) && tries=0           # it was up for a while: fresh backoff
