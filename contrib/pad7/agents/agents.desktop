@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Agents
+Comment=Claude Code and codex sessions on every box: state, live preview, jump
+Exec=sh -c 'omarchy-launch-terminal "$HOME/.local/bin/agents"'
+Icon=utilities-system-monitor
+Terminal=false
+Categories=Utility;

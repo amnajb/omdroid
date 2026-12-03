@@ -4,7 +4,7 @@
 #
 #   no session given   the box's tmux sessions are listed: one → attach it, several → pick
 #                      with fzf (or "+ new"), none → create "main"
-#   session given      attach it, creating it if missing (boxes n100:mp3)
+#   session given      attach it, creating it if missing (boxes mybox:api)
 #   BOXES_TMUX=off     plain login shell, no tmux at all
 #
 # Inside, switch sessions with tmux's own prefix+s; detach (prefix+d) or exit ends the loop.
@@ -38,10 +38,19 @@ if [[ -z $s && ${BOXES_TMUX:-on} != off ]]; then
 fi
 printf '\033]0;box: %s%s\007' "$b" "${s:+ · $s}"
 
+# TCP fallback for alerts (boxes hooks mode <box> tcp): forward the tablet's boxes-notifyd.
+fwd=()
+if [[ -e ${XDG_CONFIG_HOME:-$HOME/.config}/boxes/notify-tcp ]]; then
+  port=${BOXES_NOTIFY_PORT:-47177}
+  fwd=(-o ExitOnForwardFailure=no -R "127.0.0.1:$port:127.0.0.1:$port")
+  d=$(dirname "$(readlink -f "$0")")
+  [[ -x $d/boxes-notifyd ]] && (setsid -f "$d/boxes-notifyd" </dev/null >/dev/null 2>&1 &)  # exits by itself if one is running
+fi
+
 tries=0
 while :; do
   start=$SECONDS
-  TERM=xterm-256color ssh -t "$b" "$(remote_cmd "$s")"   # foot's TERM is unknown on most servers
+  TERM=xterm-256color ssh -t "${fwd[@]}" "$b" "$(remote_cmd "$s")"   # foot's TERM is unknown on most servers
   rc=$?
   [[ $rc -eq 0 ]] && exit 0                       # detached or logged out on purpose
   (( SECONDS - start > 30 )) && tries=0           # it was up for a while: fresh backoff

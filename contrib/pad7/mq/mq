@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""mq — MarQo from the keyboard: what needs you, your approvals, quick-capture a spark.
+
+  mq                 dashboard picker (fzf): Enter opens the item in MarQo, Ctrl-S captures
+                     a spark, Ctrl-R reloads. Without a terminal/fzf it prints the dashboard.
+  mq attention       what needs attention across campaigns (plain text; alias: mq a)
+  mq work            my open tasks and what waits for my approval
+  mq campaigns       active campaigns: stage, next step, days to post
+  mq ideas [n]       latest ideas/sparks on the Idea Board
+  mq chats           conversations with unread messages
+  mq brief           the owner brief (owners/admins/report access)
+  mq spark <text>    add a spark (first line = title, #tags = tags). --clip uses the clipboard
+  mq capture         prompt for a spark (bound to a key; opens in a small floating terminal)
+  mq flush           send sparks that were captured while offline
+  mq watch [--once] [--every MIN]   toast when something new needs YOU (run from autostart)
+  mq open [path]     open MarQo (or /approvals, /my-work, ...) as a web app window
+  mq login           store the server URL and your personal token (asked, never echoed)
+  mq whoami | mq tools | mq call <tool> ['<json args>']
+
+Auth: a MarQo personal token (Settings -> AI connections). A read-only token is enough for
+everything except `spark`/`capture`. It lives in ~/.config/mq/config (mode 600):
+    url=https://<your MarQo host>
+    token=mq_...
+mq talks only to <url>/api/mcp (JSON-RPC, Bearer token). It never approves, schedules or
+publishes anything: the server has no tool for that. Python 3 stdlib only.
+"""
+import datetime
+import getpass
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+HOME = os.path.expanduser("~")
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "mq", "config")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), "mq")
+OUTBOX = os.path.join(STATE, "outbox.jsonl")
+SEEN = os.path.join(STATE, "seen.json")
+READ_ONLY = {"whoami", "what_needs_attention", "my_work", "list_campaigns", "list_ideas",
+             "list_conversations", "owner_brief", "pulse", "list_tasks", "get_campaign", "list_people"}
+
+
+class MqError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- config + transport
+def config():
+    c = {"url": os.environ.get("MQ_URL", ""), "token": os.environ.get("MQ_TOKEN", "")}
+    if os.path.exists(CONF):
+        mode = stat.S_IMODE(os.stat(CONF).st_mode)
+        if mode & 0o077:
+            raise MqError("%s is readable by others (mode %o). Run: chmod 600 %s" % (CONF, mode, CONF))
+        with open(CONF) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    c.setdefault(k.strip(), "")
+                    c[k.strip()] = c[k.strip()] or v.strip()
+    if not c["url"] or not c["token"]:
+        raise MqError("not set up yet. Create a personal token in MarQo (Settings -> AI connections),\n"
+                      "then run: mq login")
+    c["url"] = c["url"].rstrip("/")
+    if not (c["url"].startswith("https://") or c["url"].startswith("http://127.0.0.1")
+            or c["url"].startswith("http://localhost")):
+        raise MqError("refusing to send a token over plain http to %s" % c["url"])
+    return c
+
+
+def rpc(method, params=None, cfg=None):
+    cfg = cfg or config()
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode()
+    req = urllib.request.Request(cfg["url"] + "/api/mcp", data=body, method="POST", headers={
+        "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+        "Authorization": "Bearer " + cfg["token"], "User-Agent": "mq-cli/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            d = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise MqError("the server rejected the token (401): expired or revoked? Run: mq login")
+        if e.code == 429:
+            raise MqError("rate limited (429), try again in a minute")
+        raise MqError("server answered HTTP %d" % e.code)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise ConnectionError(str(getattr(e, "reason", e)))
+    if d.get("error"):
+        raise MqError(str(d["error"].get("message", d["error"])))
+    return d.get("result") or {}
+
+
+def call(tool, args=None, cfg=None):
+    res = rpc("tools/call", {"name": tool, "arguments": args or {}}, cfg)
+    text = ""
+    for part in res.get("content") or []:
+        if part.get("type") == "text":
+            text = part.get("text", "")
+            break
+    if res.get("isError"):
+        raise MqError(text or "the server refused %s" % tool)
+    try:
+        return json.loads(text)
+    except ValueError:
+        sc = res.get("structuredContent")
+        if isinstance(sc, dict) and list(sc.keys()) == ["items"]:
+            return sc["items"]
+        return sc if sc is not None else text
+
+
+# ---------------------------------------------------------------- formatting
+def days_ago(iso):
+    try:
+        t = datetime.datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        return (datetime.datetime.now(datetime.timezone.utc) - t).days
+    except ValueError:
+        return None
+
+
+def short(s, n):
+    s = " ".join(str("" if s is None else s).split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def my_name(who):
+    you = who.get("you") if isinstance(who, dict) else None
+    if isinstance(you, dict):
+        return str(you.get("name") or you.get("displayName") or "")
+    return str(you or "")
+
+
+def next_label(nxt):
+    item = (nxt or {}).get("item") or {}
+    label = item.get("label")
+    if isinstance(label, dict):
+        return label.get("en") or next(iter(label.values()), "")
+    key = str(item.get("key") or (nxt or {}).get("kind") or "")
+    if "goal" in item:
+        return "%s %s/%s" % (key, item.get("count", 0), item["goal"])
+    return key
+
+
+def rows(att, work, convs, me=""):
+    """-> list of (tag, text, web path, key, mine?) — mine marks what needs the user personally."""
+    out = []
+    for a in (work or {}).get("waitingForYourApproval") or []:
+        out.append(("APPROVE", "%s — %s (from %s)" % (short(a.get("caption") or a.get("kind"), 60),
+                    short(a.get("campaign"), 30), a.get("requestedBy") or "?"), "/approvals",
+                    "ap:%s:%s" % (a.get("campaign"), a.get("requestedAt")), True))
+    for p in (att or {}).get("sentBackWithNotes") or []:
+        out.append(("SENT BACK", "%s — note: %s" % (short(p.get("caption"), 40), short(p.get("reviewNote"), 50)),
+                    "/approvals", "sb:%s" % p.get("postId"), True))
+    for t in (work or {}).get("tasks") or []:
+        due = t.get("dueDate")
+        out.append(("MY TASK", "%s%s — %s" % (short(t.get("title"), 60), " (due %s)" % str(due)[:10] if due else "",
+                    short(t.get("campaign"), 30)),
+                    "/projects/%s" % t["campaignId"] if t.get("campaignId") else "/my-work",
+                    "mt:%s" % (t.get("taskId") or t.get("id")), True))
+    for kind in ("people", "groups"):
+        for c in (convs or {}).get(kind) or []:
+            n = c.get("unreadCount") or 0
+            if n:
+                out.append(("CHAT", "%s — %d unread" % (short(c.get("name") or c.get("title") or kind, 40), n),
+                            "/messages", "ch:%s:%s" % (c.get("id") or c.get("name"), n), True))
+    mine_ids = set(r[3][3:] for r in out if r[0] == "MY TASK")
+    for t in (att or {}).get("overdueOrDueSoonTasks") or []:
+        if str(t.get("taskId")) in mine_ids:
+            continue
+        d = days_ago(t.get("dueDate"))
+        when = ("overdue %dd" % d if d is not None else "overdue") if t.get("overdue") else "due %s" % str(t.get("dueDate"))[:10]
+        mine = bool(me) and t.get("assignee") == me
+        out.append(("TASK", "%s: %s — %s · %s" % (when, short(t.get("title"), 56), t.get("assignee") or "nobody",
+                    short(t.get("campaign"), 28)), "/projects/%s" % t.get("campaignId"), "t:%s" % t.get("taskId"), mine))
+    for p in (att or {}).get("waitingOnReviewerOver2Days") or []:
+        d = days_ago(p.get("inReviewSince"))
+        out.append(("IN REVIEW", "%s waiting — %s (reviewer: %s)" % ("%dd" % d if d is not None else "long",
+                    short(p.get("campaign"), 40), p.get("reviewer") or "nobody"), "/approvals", "r:%s" % p.get("postId"), False))
+    for p in (att or {}).get("draftsMissingSomething") or []:
+        need = "/".join(k for k, f in (("media", "needsMedia"), ("caption", "needsCaption")) if p.get(f)) or "something"
+        out.append(("DRAFT", "needs %s — %s" % (need, short(p.get("campaign") or p.get("caption"), 50)),
+                    "/approvals", "d:%s" % p.get("postId"), False))
+    for c in (att or {}).get("postingWithinAWeekOrAtRisk") or []:
+        out.append(("AT RISK" if c.get("atRisk") else "SOON", "%s — posts in %sd [%s]" % (short(c.get("name"), 44),
+                    c.get("daysToPost"), c.get("stage")), "/projects/%s" % c.get("campaignId"), "c:%s" % c.get("campaignId"), False))
+    for c in (att or {}).get("nextStepPerCampaign") or []:
+        out.append(("NEXT", "%s [%s] -> %s" % (short(c.get("name"), 44), c.get("stage"), next_label(c.get("next"))),
+                    "/projects/%s" % c.get("campaignId"), "n:%s" % c.get("campaignId"), False))
+    return out
+
+
+def gather(cfg, with_convs=True):
+    att = call("what_needs_attention", cfg=cfg)
+    work = call("my_work", cfg=cfg)
+    convs, me = {}, ""
+    if with_convs:
+        try:
+            convs = call("list_conversations", cfg=cfg)
+        except MqError:
+            pass
+    try:
+        me = my_name(call("whoami", cfg=cfg))
+    except MqError:
+        pass
+    return rows(att, work, convs, me)
+
+
+def show(rws):
+    if not rws:
+        print("Nothing needs attention.")
+    for tag, text, _path, _key, mine in rws:
+        print("%s %-9s %s" % ("*" if mine else " ", tag, text))
+
+
+def generic(d, indent=0):
+    pad = "  " * indent
+    if isinstance(d, dict):
+        for k, v in d.items():
+            if isinstance(v, (dict, list)) and v:
+                print("%s%s:" % (pad, k))
+                generic(v, indent + 1)
+            elif v not in (None, "", [], {}):
+                print("%s%s: %s" % (pad, k, short(v, 110)))
+    elif isinstance(d, list):
+        for v in d:
+            if isinstance(v, dict):
+                print("%s- %s" % (pad, short(" · ".join("%s" % x for x in v.values()
+                                                       if isinstance(x, (str, int, float)) and x != ""), 120)))
+            else:
+                print("%s- %s" % (pad, short(v, 110)))
+    else:
+        print("%s%s" % (pad, d))
+
+
+# ---------------------------------------------------------------- actions
+def open_web(cfg, path=""):
+    url = cfg["url"] + (path if path.startswith("/") else "/" + path if path else "")
+    for launcher in ("omarchy-launch-webapp", "xdg-open"):
+        if shutil.which(launcher):
+            subprocess.Popen([launcher, url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            return
+    print(url)
+
+
+def outbox_read():
+    try:
+        with open(OUTBOX) as f:
+            return [json.loads(l) for l in f if l.strip()]
+    except (OSError, ValueError):
+        return []
+
+
+def outbox_write(items):
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    if not items:
+        if os.path.exists(OUTBOX):
+            os.unlink(OUTBOX)
+        return
+    fd = os.open(OUTBOX + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        for it in items:
+            f.write(json.dumps(it) + "\n")
+    os.replace(OUTBOX + ".tmp", OUTBOX)
+
+
+def flush(cfg, quiet=False):
+    items, left = outbox_read(), []
+    for i, it in enumerate(items):
+        try:
+            call("add_spark", {"text": it["text"]}, cfg)
+        except ConnectionError:
+            left = items[i:]
+            break
+        except MqError as e:
+            print("mq: a queued spark was refused (%s): %s" % (e, short(it["text"], 50)), file=sys.stderr)
+            left.append(it)
+    if len(left) != len(items):
+        outbox_write(left)
+    sent = len(items) - len(left)
+    if sent and not quiet:
+        print("sent %d queued spark%s" % (sent, "" if sent == 1 else "s"))
+    return sent
+
+
+def spark(text):
+    text = text.strip()
+    if not text:
+        raise MqError("nothing to capture")
+    cfg = config()
+    try:
+        flush(cfg)
+        res = call("add_spark", {"text": text}, cfg)
+        print("spark added%s: %s" % (" (%s)" % res["id"][:8] if isinstance(res, dict) and res.get("id") else "",
+                                    short(text.split("\n")[0], 70)))
+        toast("MarQo", "Spark added: " + short(text.split("\n")[0], 60), "/idea-board", cfg, low=True)
+    except ConnectionError as e:
+        outbox_write(outbox_read() + [{"text": text, "ts": int(time.time())}])
+        print("offline (%s): kept in the outbox, `mq flush` or the next capture sends it" % e)
+    except MqError as e:
+        if "write" in str(e).lower() or "read" in str(e).lower() or "permission" in str(e).lower():
+            raise MqError("%s\nA spark needs a token with write access (MarQo: Settings -> AI connections)." % e)
+        raise
+
+
+def toast(title, body, path, cfg, low=False):
+    cmd = os.environ.get("MQ_TOAST_CMD")
+    me = os.path.realpath(sys.argv[0])
+    if cmd:
+        subprocess.call([cmd, title, body, path])
+    elif shutil.which("omarchy-notification-send"):
+        subprocess.call(["omarchy-notification-send", "--app-name", "MarQo", "-u", "low" if low else "normal",
+                         "-g", "\U000f0176", title, body, "--exec", me, "open", path])
+    elif shutil.which("notify-send"):
+        subprocess.call(["notify-send", "-a", "MarQo", title, body])
+
+
+def watch_once(cfg):
+    """Toast once per new thing that needs the user personally. Returns the number announced."""
+    try:
+        seen = set(json.load(open(SEEN)))
+        first = False
+    except (OSError, ValueError):
+        seen, first = set(), True
+    mine = [r for r in gather(cfg) if r[4]]
+    new = [r for r in mine if r[3] not in seen]
+    if new:
+        counts = {}
+        for r in new:
+            counts[r[0]] = counts.get(r[0], 0) + 1
+        words = {"APPROVE": "to approve", "SENT BACK": "sent back", "MY TASK": "for you",
+                 "CHAT": "unread chat", "TASK": "overdue"}
+        title = "MarQo — " + ", ".join("%d %s" % (n, words.get(k, k.lower())) for k, n in counts.items())
+        body = short(new[0][1], 110) + (" (+%d more)" % (len(new) - 1) if len(new) > 1 else "")
+        toast(short(title, 78), body, new[0][2] if len(counts) == 1 else "/my-work", cfg)
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    with open(SEEN + ".tmp", "w") as f:
+        json.dump(sorted(r[3] for r in mine), f)   # things that went away may be announced again later
+    os.replace(SEEN + ".tmp", SEEN)
+    return len(new)
+
+
+def picker(cfg):
+    me = os.path.realpath(sys.argv[0])
+    if not (sys.stdout.isatty() and shutil.which("fzf")):
+        return show(gather(cfg))
+    while True:
+        rws = gather(cfg)
+        lines = ["%s\t%s %-9s %s" % (r[2], "*" if r[4] else " ", r[0], r[1]) for r in rws] or ["/\t  Nothing needs attention."]
+        p = subprocess.run(["fzf", "--delimiter=\t", "--with-nth=2..", "--reverse", "--height=100%", "--no-sort",
+                            "--prompt=marqo> ", "--expect=ctrl-s,ctrl-r,ctrl-o",
+                            "--header=Enter: open in MarQo   Ctrl-S: capture spark   Ctrl-R: reload   Ctrl-O: open MarQo   * = needs you"],
+                           input="\n".join(lines), stdout=subprocess.PIPE, universal_newlines=True)
+        out = p.stdout.split("\n")
+        key, sel = (out[0], out[1] if len(out) > 1 else "")
+        if key == "ctrl-r":
+            continue
+        if key == "ctrl-s":
+            subprocess.call([sys.executable, me, "capture"])
+            continue
+        if key == "ctrl-o":
+            return open_web(cfg, "")
+        if p.returncode == 0 and sel:
+            open_web(cfg, sel.split("\t")[0])
+        return
+
+
+def login():
+    print("MarQo personal token: in MarQo open Settings -> AI connections and create one.\n"
+          "Read-only is enough to look; tick write access only if you want `mq spark`.")
+    old = {}
+    try:
+        old = config()
+    except MqError:
+        pass
+    url = input("Server URL [%s]: " % (old.get("url") or "https://")).strip() or old.get("url", "")
+    token = getpass.getpass("Token (hidden): ").strip()
+    if not url or not token:
+        raise MqError("URL and token are both needed; nothing saved")
+    cfg = {"url": url.rstrip("/"), "token": token}
+    who = call("whoami", cfg=cfg)   # verifies before anything is written
+    os.makedirs(os.path.dirname(CONF), mode=0o700, exist_ok=True)
+    fd = os.open(CONF + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("url=%s\ntoken=%s\n" % (cfg["url"], token))
+    os.replace(CONF + ".tmp", CONF)
+    print("ok: signed in as %s (%s); saved %s (mode 600)" % (my_name(who) or "?", "can add things"
+          if who.get("canAddThings") else "read-only", CONF))
+
+
+def main(argv):
+    cmd = argv[0] if argv else ""
+    rest = argv[1:]
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if cmd == "login":
+        return login()
+    cfg = config()
+    if cmd == "":
+        return picker(cfg)
+    if cmd in ("attention", "a"):
+        return show(gather(cfg))
+    if cmd == "work":
+        w = call("my_work", cfg=cfg)
+        return show(rows({}, w, {})) if (w.get("tasks") or w.get("waitingForYourApproval")) else print(
+            "No open tasks, nothing waiting for your approval.")
+    if cmd == "campaigns":
+        for c in call("list_campaigns", cfg=cfg) or []:
+            t = c.get("timing") or {}
+            print("%-9s %-46s %s%s" % (c.get("stage"), short(c.get("name"), 46), "posts in %sd  " % t["daysToPost"]
+                  if t.get("daysToPost") is not None else "", ("AT RISK  " if t.get("atRisk") else "") + "-> " + next_label(c.get("next"))))
+        return 0
+    if cmd == "ideas":
+        n = int(rest[0]) if rest and rest[0].isdigit() else 20
+        for i in call("list_ideas", {"limit": max(1, min(50, n))}, cfg) or []:
+            print("%s  %-11s %s%s" % (str(i.get("createdAt"))[:10], short(i.get("by"), 11), short(i.get("title") or i.get("text"), 70),
+                                     "  #" + " #".join(i["tags"]) if i.get("tags") else ""))
+        return 0
+    if cmd == "chats":
+        r = [x for x in rows({}, {}, call("list_conversations", cfg=cfg)) if x[0] == "CHAT"]
+        return show(r) if r else print("No unread messages.")
+    if cmd == "brief":
+        return generic(call("owner_brief", {"lang": rest[0]} if rest and rest[0] in ("en", "th") else {"lang": "en"}, cfg))
+    if cmd == "whoami":
+        return generic(call("whoami", cfg=cfg))
+    if cmd == "tools":
+        for t in rpc("tools/list", cfg=cfg).get("tools") or []:
+            ro = (t.get("annotations") or {}).get("readOnlyHint")
+            print("%-5s %-28s %s" % ("read" if ro else "WRITE", t.get("name"), short(t.get("description"), 80)))
+        return 0
+    if cmd == "call":
+        if not rest:
+            raise MqError("usage: mq call <tool> ['<json args>']")
+        if rest[0] not in READ_ONLY and "--write" not in rest:
+            raise MqError("%s may change data; add --write if you mean it" % rest[0])
+        args = [a for a in rest[1:] if a != "--write"]
+        print(json.dumps(call(rest[0], json.loads(args[0]) if args else {}, cfg), indent=2, ensure_ascii=False))
+        return 0
+    if cmd == "spark":
+        if "--clip" in rest:
+            text = subprocess.run(["wl-paste", "-n"], stdout=subprocess.PIPE, universal_newlines=True).stdout
+            extra = " ".join(a for a in rest if a != "--clip")
+            text = (extra + "\n" + text) if extra else text
+        else:
+            text = " ".join(rest) if rest else sys.stdin.read()
+        return spark(text)
+    if cmd == "capture":
+        print("New spark for MarQo. First line is the title, #tags become tags. Empty line cancels.")
+        try:
+            text = input("spark> ")
+        except (EOFError, KeyboardInterrupt):
+            return 130
+        if not text.strip():
+            return 0
+        spark(text)
+        time.sleep(0.8)   # leave the result readable before the floating window closes
+        return 0
+    if cmd == "flush":
+        n = flush(cfg, quiet=True)
+        print("sent %d, %d still queued" % (n, len(outbox_read())))
+        return 0
+    if cmd == "open":
+        return open_web(cfg, rest[0] if rest else "")
+    if cmd == "watch":
+        every = 10
+        if "--every" in rest and rest.index("--every") + 1 < len(rest):
+            every = max(2, int(rest[rest.index("--every") + 1]))
+        if "--once" in rest:
+            print("%d new" % watch_once(cfg))
+            return 0
+        while True:
+            try:
+                flush(cfg, quiet=True)
+                watch_once(cfg)
+            except (MqError, ConnectionError) as e:
+                print("mq watch: %s" % e, file=sys.stderr)
+            time.sleep(every * 60)
+    raise MqError("unknown command '%s' (mq help)" % cmd)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]) or 0)
+    except MqError as e:
+        sys.exit("mq: %s" % e)
+    except ConnectionError as e:
+        sys.exit("mq: cannot reach MarQo (%s)" % e)
+    except KeyboardInterrupt:
+        sys.exit(130)

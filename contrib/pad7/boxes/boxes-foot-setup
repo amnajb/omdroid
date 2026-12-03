@@ -1,0 +1,36 @@
+#!/bin/bash
+# boxes-foot-setup [--remove] — make foot hand desktop-notification escape sequences
+# (OSC 777/99, what boxes-hook emits on a box) to boxes-toast. Adds one marked block to ~/.config/foot/foot.ini; safe to re-run.
+# Only terminal windows opened afterwards pick it up.
+set -u
+ini=${XDG_CONFIG_HOME:-$HOME/.config}/foot/foot.ini
+toast=$(dirname "$(readlink -f "$0")")/boxes-toast
+A='# >>> boxes notifications >>>' B='# <<< boxes notifications <<<'
+command -v foot >/dev/null || { echo "boxes-foot-setup: foot not found"; exit 1; }
+if [[ ! -f $ini ]]; then
+  [[ ${1:-} == --remove ]] && exit 0
+  mkdir -p "$(dirname "$ini")"
+  if [[ -f /etc/xdg/foot/foot.ini ]]; then printf '[main]\ninclude=/etc/xdg/foot/foot.ini\n' > "$ini"; else : > "$ini"; fi
+fi
+cp -p "$ini" "$ini.boxes-bak"
+strip(){ awk -v a="$A" -v b="$B" '$0==a{skip=1} !skip{print} $0==b{skip=0}' "$ini.boxes-bak" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}'; }
+if [[ ${1:-} == --remove ]]; then strip > "$ini"; echo "boxes block removed from $ini"; exit 0; fi
+ver=$(foot --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1); maj=${ver%%.*}; min=${ver##*.}
+args='--window-title ${window-title} --title ${title} --body ${body}'
+{ strip; echo; echo "$A"
+  echo "# Managed by boxes-foot-setup: alerts from boxes-hook become toasts; click focuses the window."
+  if (( ${maj:-1} > 1 || ${min:-0} >= 18 )); then
+    printf '[desktop-notifications]\ncommand=%s %s --urgency ${urgency}\ninhibit-when-focused=yes\n' "$toast" "$args"
+  else
+    printf '[main]\nnotify=%s %s\nnotify-focus-inhibit=yes\n' "$toast" "$args"
+  fi
+  # No "[bell] urgent=yes": Omarchy's Hyprland focuses a window that asks for attention
+  # (focus_on_activate), so every alert would pull you onto the box's workspace.
+  echo "$B"; } > "$ini.boxes-new"
+if foot --config="$ini.boxes-new" --check-config >/dev/null 2>"$ini.boxes-err"; then
+  mv "$ini.boxes-new" "$ini"; rm -f "$ini.boxes-err"
+  echo "foot ${ver:-?}: boxes block written to $ini (backup $ini.boxes-bak). New terminal windows use it."
+else
+  echo "boxes-foot-setup: foot rejected the new config, $ini left as it was:"; cat "$ini.boxes-err"
+  rm -f "$ini.boxes-new" "$ini.boxes-err"; exit 1
+fi

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Peek
+Comment=Open a dev server running on a box as a local app window
+Exec=sh -c 'omarchy-launch-terminal "$HOME/.local/bin/peek"'
+Icon=applications-internet
+Terminal=false
+Categories=Utility;

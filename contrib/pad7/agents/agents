@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""agents — every Claude Code / codex session on every box, in one list.
+
+  agents            picker (fzf): state, box, agent, project, tmux location, age, last line.
+                    The preview shows that pane's screen live. Enter jumps there: focuses the
+                    box's window (opens it if needed) and selects the tmux window/pane.
+                    Ctrl-R reload, Ctrl-A open every box that has an agent waiting or done.
+  agents ls         the same list as plain text (also when there is no terminal/fzf)
+  agents json       raw records
+  agents peek <box> <pane_id>    print a pane's screen (used by the preview)
+  agents go <box> <pane_id>      jump (used by Enter)
+
+States come from boxes-hook (boxes hooks install <box>): running, waiting (needs input),
+done, error, idle. Agent panes on a box without hooks show as "?" (found by process name).
+The tablet's own sessions are listed as "tablet" after `boxes hooks install --local`.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+HOME = os.path.expanduser("~")
+HOSTS = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "boxes", "hosts")
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+RPATH = 'PATH=$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH; '
+FMT = "#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_name}\t#{pane_current_command}\t#{pane_current_path}"
+REMOTE = RPATH + ('if [ -x ~/.local/bin/boxes-hook ]; then ~/.local/bin/boxes-hook agents; '
+                  'else tmux list-panes -a -F "RAW\t%s" 2>/dev/null; fi' % FMT)
+ORDER = {"waiting": 0, "error": 1, "done": 2, "running": 3, "idle": 4, "unknown": 5}
+MARK = {"waiting": "\033[33m? waiting\033[0m", "error": "\033[31m! error  \033[0m", "done": "\033[32m+ done   \033[0m",
+        "running": "\033[36m> running\033[0m", "idle": "  idle   ", "unknown": "  ?      "}
+LOCAL = os.environ.get("BOXES_LOCAL_NAME", "tablet")
+
+
+def boxes():
+    out = []
+    try:
+        with open(HOSTS) as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 3 and not p[0].startswith("#") and p[1] != "?":
+                    out.append(p[0])
+    except OSError:
+        pass
+    return out
+
+
+def parse(box, text):
+    recs = []
+    for line in text.splitlines():
+        if line.startswith("RAW\t"):
+            f = line.split("\t")[1:]
+            if len(f) == 7 and f[5].startswith(("claude", "codex")):
+                recs.append({"agent": f[5], "state": "unknown", "pane_id": f[0], "session": f[1], "window": f[2],
+                             "pane": f[3], "wname": f[4], "cwd": f[6], "ts": 0})
+        elif line.startswith("{"):
+            try:
+                recs.append(json.loads(line))
+            except ValueError:
+                pass
+    for r in recs:
+        r["box"] = box
+    return recs
+
+
+def fetch(box):
+    try:
+        if box == LOCAL:
+            hook = shutil.which("boxes-hook") or os.path.join(HOME, ".local", "bin", "boxes-hook")
+            if not os.path.exists(hook):
+                return []
+            p = subprocess.run([hook, "agents"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               timeout=8, universal_newlines=True)
+        else:
+            p = subprocess.run(SSH + [box, REMOTE], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               stdin=subprocess.DEVNULL, timeout=12, universal_newlines=True)
+        if box != LOCAL and p.returncode == 255:
+            return [{"box": box, "agent": "-", "state": "unknown", "unreachable": True}]
+        return parse(box, p.stdout)
+    except (OSError, subprocess.SubprocessError):
+        return [{"box": box, "agent": "-", "state": "unknown", "unreachable": True}]
+
+
+def collect():
+    names = boxes() + [LOCAL]
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        recs = [r for rs in ex.map(fetch, names) for r in rs]
+    recs.sort(key=lambda r: (ORDER.get(r.get("state"), 9), -int(r.get("ts") or 0)))
+    return recs
+
+
+def age(ts):
+    if not ts:
+        return ""
+    s = max(0, int(time.time() - ts))
+    return "%ds" % s if s < 60 else "%dm" % (s // 60) if s < 3600 else "%dh" % (s // 3600) if s < 86400 else "%dd" % (s // 86400)
+
+
+def line(r, color=True):
+    if r.get("unreachable"):
+        return "  offline   %-10s (no answer over ssh)" % r["box"]
+    st = r.get("state", "unknown")
+    mark = MARK.get(st, MARK["unknown"]) if color else "%-9s" % st
+    where = "%s:%s.%s" % (r.get("session", ""), r.get("window", ""), r.get("pane", "")) if r.get("pane_id") else "-"
+    proj = os.path.basename(str(r.get("cwd") or "").rstrip("/")) or "?"
+    return "%s  %-10s %-7s %-20s %-14s %4s  %s" % (mark, r["box"][:10], str(r.get("agent"))[:7], proj[:20], where[:14],
+                                                age(r.get("ts")), " ".join(str(r.get("summary") or "").split())[:70])
+
+
+def peek(box, pane):
+    cmd = "tmux capture-pane -p -e -t '%s' 2>/dev/null | tail -n %d" % (pane.replace("'", ""), 45)
+    if box == LOCAL:
+        subprocess.call(["bash", "-c", cmd])
+    else:
+        subprocess.call(SSH + [box, RPATH + cmd], stdin=subprocess.DEVNULL)
+
+
+def focus_title(title):
+    try:
+        out = subprocess.run(["hyprctl", "clients", "-j"], stdout=subprocess.PIPE, timeout=3).stdout
+        cl = json.loads(out)
+        addr = next((c["address"] for c in cl if c.get("title") == title), None) or \
+            next((c["address"] for c in cl if str(c.get("title", "")).startswith(title + " · ")), None)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    if not addr:
+        return False
+    for d in (['hl.dsp.focus({ window = "address:%s" })' % addr], ["focuswindow", "address:" + addr]):
+        if subprocess.call(["hyprctl", "dispatch"] + d, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+            return True
+    return False
+
+
+def go(box, pane, session=""):
+    """Show the pane: on the box, switch an attached tmux client to it (a box window may sit in
+    another session), then bring that box's window forward, opening it if there is none."""
+    has = pane and pane != "-"
+    sel = ("c=$(tmux list-clients -F '#{client_name}' 2>/dev/null | head -1); "
+           "[ -n \"$c\" ] && tmux switch-client -c \"$c\" -t '%s' 2>/dev/null; "
+           "tmux select-window -t '%s' \\; select-pane -t '%s'" % (pane, pane, pane)) if has else ""
+    if box == LOCAL:
+        return subprocess.call(["bash", "-c", sel]) if sel else 0
+    if sel:
+        subprocess.call(SSH + [box, RPATH + sel], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not focus_title("box: " + box):
+        b = shutil.which("boxes") or os.path.join(HOME, ".local", "bin", "boxes")
+        if os.path.exists(b):
+            subprocess.call([b, box + (":" + session if session else "")])
+            time.sleep(1)
+        else:
+            print("agents: no window titled 'box: %s' and boxes is not installed" % box, file=sys.stderr)
+    return 0
+
+
+def main(argv):
+    me = os.path.realpath(sys.argv[0])
+    cmd = argv[0] if argv else ""
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if cmd == "peek" and len(argv) == 3:
+        return peek(argv[1], argv[2])
+    if cmd == "go" and len(argv) == 3:
+        return go(argv[1], argv[2])
+    if cmd == "json":
+        for r in collect():
+            print(json.dumps(r))
+        return 0
+    if cmd == "rows":   # for fzf reload: box \t pane \t session \t display
+        for r in collect():
+            print("%s\t%s\t%s\t%s" % (r["box"], r.get("pane_id") or "-", r.get("session") or "", line(r)))
+        return 0
+    if cmd == "ls" or not (sys.stdout.isatty() and shutil.which("fzf")):
+        recs = collect()
+        for r in recs:
+            print(line(r, color=sys.stdout.isatty()))
+        if not recs:
+            print("No agent sessions found. Set up a box with: boxes hooks install <box>")
+        return 0
+    q = "'%s'" % me.replace("'", "'\\''")
+    p = subprocess.run(["fzf", "--ansi", "--delimiter=\t", "--with-nth=4..", "--reverse", "--height=100%", "--no-sort",
+                        "--prompt=agent> ", "--expect=ctrl-a",
+                        "--header=Enter: jump   Ctrl-R: reload   Ctrl-A: open all waiting/done",
+                        "--bind", "start:reload(%s rows)" % q, "--bind", "ctrl-r:reload(%s rows)" % q,
+                        "--preview", "%s peek {1} {2}" % q, "--preview-window=down,60%,follow"],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, universal_newlines=True)
+    out = p.stdout.split("\n")
+    if out and out[0] == "ctrl-a":
+        seen = set()
+        for r in collect():
+            if r.get("state") in ("waiting", "done", "error") and r["box"] not in seen and r["box"] != LOCAL:
+                seen.add(r["box"])
+                go(r["box"], r.get("pane_id") or "-", r.get("session") or "")
+        return 0
+    if p.returncode == 0 and len(out) > 1 and out[1]:
+        f = out[1].split("\t")
+        return go(f[0], f[1], f[2] if len(f) > 2 else "")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]) or 0)
+    except KeyboardInterrupt:
+        sys.exit(130)

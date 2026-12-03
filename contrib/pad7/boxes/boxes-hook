@@ -1,0 +1,697 @@
+#!/usr/bin/env python3
+"""boxes-hook: "prompt finished" alerts from a box to the terminal you are attached with.
+
+Runs ON a box (or on the tablet itself). Called by Claude Code hooks, codex `notify`, the
+shell precmd helper, or by hand; turns the event into a desktop-notification escape sequence
+(OSC 777) written to the terminal behind the tmux pane, so the foot window on the tablet
+raises a toast. No daemon, no extra port: it rides the SSH session that is already open.
+
+  boxes-hook claude            Claude Code hook (JSON on stdin)
+  boxes-hook codex '<json>'    codex `notify` program
+  boxes-hook done [-a app] [-s secs] [text...]   generic "this finished" (also: boxes-done)
+  boxes-hook emit <title> <body>                 raw notification
+  boxes-hook test              send a test notification
+  boxes-hook agents            print agent session states as JSON lines (used by `agents`)
+  boxes-hook install [--name N] [--precmd] [--no-claude] [--no-codex] [--no-tmux]
+  boxes-hook uninstall
+  boxes-hook status
+
+Config (optional): ~/.config/boxes/hook.conf, key=value
+  name=<box label>   mode=osc|tcp|both   port=47177   summary=on|off   bell=on|off
+  min_seconds=0      (skip "finished" alerts for turns shorter than this)
+Python 3.6+, stdlib only.
+"""
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+# Hooks may run with a bare PATH (macOS launch environments): make sure tmux/ps are found.
+os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", "/usr/bin:/bin"), os.path.join(HOME, ".local", "bin"),
+                                      "/usr/local/bin", "/opt/homebrew/bin"])
+CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "boxes")
+CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "boxes")
+AGENTS_DIR = os.path.join(CACHE_DIR, "agents")
+BIN = os.path.join(HOME, ".local", "bin", "boxes-hook")
+SNIPPET = os.path.join(HOME, ".local", "share", "boxes", "boxes-done.sh")
+MARK_A, MARK_B = "# >>> boxes hooks >>>", "# <<< boxes hooks <<<"
+CLAUDE_EVENTS = ("Stop", "StopFailure", "Notification", "UserPromptSubmit", "SessionStart", "SessionEnd")
+NEEDS_INPUT = ("permission_prompt", "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input")
+
+
+# ---------------------------------------------------------------- config / helpers
+def conf():
+    c = {"name": "", "mode": "osc", "port": "47177", "summary": "on", "bell": "on", "min_seconds": "0"}
+    try:
+        with open(os.path.join(CONF_DIR, "hook.conf")) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    c[k.strip()] = v.strip()
+    except OSError:
+        pass
+    if not c["name"]:
+        c["name"] = socket.gethostname().split(".")[0]
+    return c
+
+
+def run(args, timeout=3):
+    try:
+        p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=timeout, universal_newlines=True)
+        return p.stdout if p.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+SECRET = re.compile(
+    r"(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{12,}|xox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_.-]{10,}|[A-Za-z0-9+/_=-]{40,}"
+    r"|(?i:password|passwd|secret|token|api[_-]?key)\s*[=:]\s*\S+)")
+
+
+def clean(s, limit):
+    """One printable line: no control characters (they would end or corrupt the escape
+    sequence), secrets-looking tokens masked, truncated."""
+    s = SECRET.sub("[redacted]", str(s or ""))
+    s = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s if len(s) <= limit else s[: limit - 1].rstrip() + "…"
+
+
+def dur(sec):
+    sec = int(sec)
+    if sec < 60:
+        return "%ds" % sec
+    if sec < 3600:
+        return "%dm%02ds" % (sec // 60, sec % 60)
+    return "%dh%02dm" % (sec // 3600, sec % 3600 // 60)
+
+
+# ---------------------------------------------------------------- where is the terminal?
+def tmux_info():
+    """Facts about the tmux pane this process runs in, or None."""
+    pane = os.environ.get("TMUX_PANE")
+    if not (os.environ.get("TMUX") and pane):
+        return None
+    fmt = "#{pane_tty}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_name}\t#{window_active}\t#{pane_id}"
+    out = run(["tmux", "display-message", "-p", "-t", pane, fmt]).rstrip("\n")
+    parts = out.split("\t")
+    if len(parts) != 7:
+        return None
+    keys = ("tty", "session", "window", "pane", "wname", "wactive", "pane_id")
+    info = dict(zip(keys, parts))
+    info["passthrough"] = run(["tmux", "show-options", "-Apv", "-t", pane, "allow-passthrough"]).strip() or "off"
+    info["clients"] = [t for t in run(["tmux", "list-clients", "-t", info["session"], "-F", "#{client_tty}"]).split() if t]
+    return info
+
+
+def ancestor_tty():
+    """Hooks have no controlling terminal: find the one our ancestors (claude, the shell) use."""
+    for fd in (2, 0, 1):
+        try:
+            if os.isatty(fd):
+                return os.ttyname(fd)
+        except OSError:
+            pass
+    pid = os.getpid()
+    for _ in range(12):
+        out = run(["ps", "-o", "ppid=,tty=", "-p", str(pid)]).split()
+        if len(out) < 2:
+            break
+        ppid, tty = out[0], out[1]
+        if tty not in ("?", "??", "-"):
+            dev = tty if tty.startswith("/dev/") else "/dev/" + tty
+            if os.path.exists(dev):
+                return dev
+        if ppid in ("0", "1"):
+            break
+        pid = int(ppid)
+    t = os.environ.get("SSH_TTY")
+    return t if t and os.path.exists(t) else None
+
+
+def write_tty(path, data):
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        os.write(fd, data)  # one write(): the sequence is not interleaved with other output
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def deliver(title, body, c=None, tm=None):
+    """Returns a short description of the route used ("" = nobody to tell)."""
+    c = c or conf()
+    title = clean(title, 80).replace(";", ",")
+    body = clean(body, 240)
+    route = []
+    if c["mode"] in ("tcp", "both"):
+        try:
+            s = socket.create_connection(("127.0.0.1", int(c["port"])), timeout=1.5)
+            s.sendall((json.dumps({"box": c["name"], "title": title, "body": body}) + "\n").encode())
+            s.close()
+            route.append("tcp")
+        except (OSError, ValueError):
+            pass
+        if c["mode"] == "tcp" and route:
+            return "tcp"
+    osc = ("\x1b]777;notify;%s;%s\x07" % (title, body)).encode("utf-8", "replace")
+    bell = b"\x07" if c["bell"] == "on" else b""
+    tm = tm if tm is not None else tmux_info()
+    if tm:
+        pt = tm["passthrough"]
+        if pt == "all" or (pt == "on" and tm["wactive"] == "1"):
+            # tmux forwards the wrapped sequence to every attached client, in order with
+            # its own output. The bare BEL flags the tmux window and reaches the client too.
+            wrapped = b"\x1bPtmux;" + osc.replace(b"\x1b", b"\x1b\x1b") + b"\x1b\\"
+            if write_tty(tm["tty"], wrapped + bell):
+                route.append("tmux-passthrough")
+        else:
+            # Passthrough is off (or the window is in the background on tmux < 3.4, where
+            # tmux would drop it): write to the attached clients' terminals directly.
+            ok = [t for t in tm["clients"] if write_tty(t, osc)]
+            if bell:
+                write_tty(tm["tty"], bell)
+            if ok:
+                route.append("tmux-client-tty")
+    else:
+        tty = ancestor_tty()
+        if tty and write_tty(tty, osc + bell):
+            route.append("tty")
+    return "+".join(route)
+
+
+# ---------------------------------------------------------------- agent state (for `agents`)
+def state_path(agent, sid):
+    return os.path.join(AGENTS_DIR, "%s-%s.json" % (agent, re.sub(r"[^A-Za-z0-9_.-]", "_", sid or "nosid")[:64]))
+
+
+def state_read(agent, sid):
+    try:
+        with open(state_path(agent, sid)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def state_write(agent, sid, tm, **kw):
+    try:
+        os.makedirs(AGENTS_DIR, mode=0o700, exist_ok=True)
+        st = state_read(agent, sid)
+        st.update(agent=agent, sid=sid, ts=int(time.time()))
+        if tm:
+            st.update(session=tm["session"], window=tm["window"], pane=tm["pane"],
+                      pane_id=tm["pane_id"], wname=tm["wname"])
+        st.update(kw)
+        tmp = state_path(agent, sid) + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(st, f)
+        os.replace(tmp, state_path(agent, sid))
+    except OSError:
+        pass
+
+
+def cmd_agents():
+    """One JSON line per known agent session; sessions whose tmux pane is gone are dropped."""
+    live = {}
+    for l in run(["tmux", "list-panes", "-a", "-F", "#{pane_id}\t#{pane_current_command}"]).splitlines():
+        pid, _, pcmd = l.partition("\t")
+        live[pid] = pcmd
+    seen = set()
+    c = conf()
+    try:
+        names = sorted(os.listdir(AGENTS_DIR))
+    except OSError:
+        names = []
+    for n in names:
+        p = os.path.join(AGENTS_DIR, n)
+        if not n.endswith(".json"):
+            continue
+        try:
+            with open(p) as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            continue
+        pid = st.get("pane_id")
+        # gone: the pane closed, or it is back at a shell prompt (the agent exited without
+        # a SessionEnd), or a pane-less session has been quiet for a day
+        stale = (pid and (pid not in live or live[pid] in ("bash", "zsh", "fish", "sh", "dash"))) or \
+            (not pid and time.time() - st.get("ts", 0) > 86400)
+        if stale:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+            continue
+        if pid:
+            if pid in seen:      # an older session that ran in the same pane
+                continue
+            seen.add(pid)
+        st["box"] = c["name"]
+        print(json.dumps(st))
+    # panes running an agent that never fired a hook (started before install, or no hooks)
+    fmt = "#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_name}\t#{pane_current_command}\t#{pane_current_path}"
+    for line in run(["tmux", "list-panes", "-a", "-F", fmt]).splitlines():
+        f = line.split("\t")
+        if len(f) == 7 and f[0] not in seen and re.match(r"^(claude|codex)", f[5]):
+            print(json.dumps({"box": c["name"], "agent": f[5], "state": "unknown", "pane_id": f[0],
+                              "session": f[1], "window": f[2], "pane": f[3], "wname": f[4],
+                              "cwd": f[6], "ts": 0}))
+
+
+# ---------------------------------------------------------------- event handlers
+def where(tm):
+    return " [%s:%s.%s]" % (tm["session"], tm["window"], tm["pane"]) if tm else ""
+
+
+def project(cwd):
+    return os.path.basename((cwd or os.getcwd()).rstrip("/")) or "/"
+
+
+def notify_event(agent, kind, cwd, summary="", elapsed=None, tm=None, c=None):
+    c = c or conf()
+    tm = tm if tm is not None else tmux_info()
+    glyph, word = {"done": ("✔", "finished"), "input": ("✋", "needs input"),
+                   "error": ("✖", "failed")}[kind]
+    title = "%s %s · %s" % (glyph, c["name"], agent)
+    body = "%s — %s" % (project(cwd), word)
+    if elapsed is not None and kind == "done":
+        body += " in " + dur(elapsed)
+    body += where(tm)
+    if summary and c["summary"] == "on":
+        body += " · " + clean(summary, 110)
+    return deliver(title, body, c, tm)
+
+
+def cmd_claude():
+    try:
+        d = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    ev, sid, cwd = d.get("hook_event_name", ""), d.get("session_id", ""), d.get("cwd", "")
+    c, tm, now = conf(), tmux_info(), time.time()
+    if ev == "SessionEnd":
+        try:
+            os.unlink(state_path("claude", sid))
+        except OSError:
+            pass
+    elif ev == "SessionStart":
+        if not state_read("claude", sid):
+            state_write("claude", sid, tm, state="idle", cwd=cwd)
+    elif ev == "UserPromptSubmit":
+        state_write("claude", sid, tm, state="running", cwd=cwd, t0=int(now), summary="")
+    elif ev == "Stop":
+        st = state_read("claude", sid)
+        elapsed = now - st["t0"] if st.get("state") in ("running", "waiting") and st.get("t0") else None
+        summary = clean(d.get("last_assistant_message") or "", 110)
+        state_write("claude", sid, tm, state="done", cwd=cwd, summary=summary)
+        if elapsed is None or elapsed >= float(c.get("min_seconds") or 0):
+            notify_event("claude", "done", cwd, summary, elapsed, tm, c)
+    elif ev == "StopFailure":
+        summary = clean(d.get("error") or d.get("last_assistant_message") or "", 110)
+        state_write("claude", sid, tm, state="error", cwd=cwd, summary=summary)
+        notify_event("claude", "error", cwd, summary, None, tm, c)
+    elif ev == "Notification":
+        nt = d.get("notification_type", "")
+        if nt in NEEDS_INPUT or (not nt and d.get("message")):
+            summary = clean(d.get("message") or "", 110)
+            state_write("claude", sid, tm, state="waiting", cwd=cwd, summary=summary)
+            notify_event("claude", "input", cwd, summary, None, tm, c)
+    return 0
+
+
+def cmd_codex(argv):
+    try:
+        d = json.loads(argv[0]) if argv else {}
+    except ValueError:
+        return 0
+    if d.get("type") not in (None, "agent-turn-complete"):
+        return 0
+    tm, cwd = tmux_info(), d.get("cwd") or os.getcwd()
+    summary = clean(d.get("last-assistant-message") or "", 110)
+    state_write("codex", d.get("thread-id") or (tm or {}).get("pane_id", "codex"), tm,
+                state="done", cwd=cwd, summary=summary)
+    notify_event("codex", "done", cwd, summary, None, tm)
+    return 0
+
+
+def cmd_done(argv):
+    app, secs, text = "shell", None, []
+    while argv:
+        a = argv.pop(0)
+        if a == "-a" and argv:
+            app = argv.pop(0)
+        elif a == "-s" and argv:
+            try:
+                secs = float(argv.pop(0))
+            except ValueError:
+                pass
+        else:
+            text.append(a)
+    notify_event(app, "done", os.getcwd(), " ".join(text), secs)
+    return 0
+
+
+# ---------------------------------------------------------------- install / uninstall
+PRECMD = r'''# boxes-done.sh — toast on the tablet when a long shell command finishes (bash and zsh).
+# Sourced from the marked "boxes hooks" block in ~/.bashrc / ~/.zshrc.
+#   BOXES_DONE_SECONDS   minimum run time before a command is announced (default 30)
+#   BOXES_DONE_IGNORE    regex of commands never announced (interactive programs)
+: "${BOXES_DONE_SECONDS:=30}"
+: "${BOXES_DONE_IGNORE:=^(sudo +)?(ssh|mosh|tmux|vim?|nvim|nano|less|more|man|top|htop|btop|claude|codex|fzf|watch|tail|journalctl|git +(log|diff|show)|lazygit|python3?$|node$|bash$|zsh$|fg)( |$)}"
+__boxes_done() { # <exit status> <seconds> <command line>
+  local rc=$1 secs=$2 cmd=$3
+  [ "$secs" -ge "$BOXES_DONE_SECONDS" ] 2>/dev/null || return 0
+  printf '%s' "$cmd" | grep -Eq "$BOXES_DONE_IGNORE" && return 0
+  [ "$rc" -eq 0 ] || cmd="exit $rc: $cmd"
+  ( "$HOME/.local/bin/boxes-hook" done -a shell -s "$secs" "$cmd" >/dev/null 2>&1 & )
+}
+if [ -n "${ZSH_VERSION:-}" ]; then
+  autoload -Uz add-zsh-hook
+  __boxes_preexec() { __boxes_t0=$SECONDS; __boxes_cmd=$1; }
+  __boxes_precmd() {
+    local rc=$?
+    [ -n "${__boxes_t0:-}" ] && __boxes_done "$rc" $((SECONDS - __boxes_t0)) "$__boxes_cmd"
+    unset __boxes_t0
+  }
+  add-zsh-hook preexec __boxes_preexec
+  add-zsh-hook precmd __boxes_precmd
+elif [ -n "${BASH_VERSION:-}" ] && [ "${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}" -ge 44 ]; then
+  # PS0 is expanded right before a command runs, in a subshell: note the start time in a file.
+  __boxes_t0f=${XDG_CACHE_HOME:-$HOME/.cache}/boxes/t0; mkdir -p "$__boxes_t0f" 2>/dev/null
+  find "$__boxes_t0f" -type f -mtime +1 -delete 2>/dev/null
+  __boxes_t0f=$__boxes_t0f/$$
+  PS0='$(echo $SECONDS >| "$__boxes_t0f")'"${PS0:-}"
+  __boxes_precmd() {
+    local rc=$? t0=
+    if [ -s "$__boxes_t0f" ]; then
+      read -r t0 < "$__boxes_t0f"; : >| "$__boxes_t0f"
+      [ -n "$t0" ] && __boxes_done "$rc" $((SECONDS - t0)) "$(HISTTIMEFORMAT='' builtin history 1 | sed 's/^ *[0-9]* *//')"
+    fi
+    return $rc
+  }
+  case ";${PROMPT_COMMAND:-};" in
+    *";__boxes_precmd;"*) ;;
+    *) PROMPT_COMMAND="__boxes_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+  esac
+fi
+'''
+
+
+def backup(path):
+    if os.path.exists(path):
+        b = "%s.boxes-bak-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
+        shutil.copy2(path, b)
+        return b
+    return None
+
+
+def atomic_write(path, text, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if mode is None:
+        mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o644
+    tmp = path + ".boxes-tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def block_set(path, lines, create=True):
+    """Insert/replace/remove (lines=None) our marked block; everything else is untouched."""
+    try:
+        with open(path) as f:
+            text = f.read()
+    except OSError:
+        if lines is None or not create:
+            return False
+        text = ""
+    pat = re.compile(r"\n?%s\n.*?%s\n?" % (re.escape(MARK_A), re.escape(MARK_B)), re.S)
+    stripped = pat.sub("\n" if lines is not None else "", text)
+    if lines is None:
+        new = stripped
+    else:
+        new = stripped.rstrip("\n") + ("\n\n" if stripped.strip() else "") + \
+            "\n".join([MARK_A] + lines + [MARK_B]) + "\n"
+    if new != text:
+        atomic_write(path, new)
+        return True
+    return False
+
+
+def claude_settings_path():
+    return os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude"), "settings.json")
+
+
+def is_ours(group):
+    return any("boxes-hook" in str(h.get("command", "")) for h in group.get("hooks", []) if isinstance(h, dict))
+
+
+def claude_install(remove=False):
+    path = claude_settings_path()
+    data = {}
+    if os.path.exists(path):
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except ValueError as e:
+            print("  claude: %s is not valid JSON (%s) — left untouched" % (path, e))
+            return False
+        if not isinstance(data, dict):
+            print("  claude: %s is not a JSON object — left untouched" % path)
+            return False
+    elif remove:
+        return True
+    before = json.dumps(data, sort_keys=True)
+    hooks = data.get("hooks")
+    if hooks is None:
+        hooks = {}
+    if not isinstance(hooks, dict):
+        print("  claude: unexpected \"hooks\" value in %s — left untouched" % path)
+        return False
+    for ev in CLAUDE_EVENTS:
+        groups = hooks.get(ev) or []
+        if not isinstance(groups, list):
+            print("  claude: unexpected hooks.%s in %s — left untouched" % (ev, path))
+            return False
+        groups = [g for g in groups if not (isinstance(g, dict) and is_ours(g))]
+        if not remove:
+            g = {"hooks": [{"type": "command", "command": BIN + " claude", "timeout": 10, "async": True}]}
+            if ev == "Notification":
+                g["matcher"] = "|".join(NEEDS_INPUT)
+            groups.append(g)
+        if groups:
+            hooks[ev] = groups
+        else:
+            hooks.pop(ev, None)
+    if hooks:
+        data["hooks"] = hooks
+    else:
+        data.pop("hooks", None)
+    if json.dumps(data, sort_keys=True) == before:
+        print("  claude: %s already up to date" % path)
+        return True
+    b = backup(path)
+    atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                 None if os.path.exists(path) else 0o600)
+    print("  claude: %s hooks in %s%s" % ("removed" if remove else "merged", path,
+                                         " (backup %s)" % b if b else ""))
+    return True
+
+
+def codex_install(remove=False):
+    path = os.path.join(os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex"), "config.toml")
+    if not os.path.isdir(os.path.dirname(path)):
+        return
+    try:
+        with open(path) as f:
+            lines = f.read().split("\n")
+    except OSError:
+        if remove:
+            return
+        lines = []
+    # `notify` must be a top-level key, i.e. before the first [table].
+    first_table = next((i for i, l in enumerate(lines) if l.lstrip().startswith("[")), len(lines))
+    idx = next((i for i in range(first_table) if re.match(r"\s*notify\s*=", lines[i])), None)
+    ours = 'notify = ["%s", "codex"]  # boxes hooks' % BIN
+    if idx is not None and "boxes-hook" not in lines[idx]:
+        if not remove:
+            print("  codex: config.toml already has its own `notify` — left untouched. To chain it,\n"
+                  "         call `%s codex \"$1\"` from that program." % BIN)
+        return
+    if remove:
+        if idx is None:
+            return
+        new = lines[:idx] + lines[idx + 1:]
+    elif idx is not None:
+        if lines[idx] == ours:
+            print("  codex: already up to date")
+            return
+        new = lines[:idx] + [ours] + lines[idx + 1:]
+    else:
+        new = [ours] + lines
+    b = backup(path)
+    atomic_write(path, "\n".join(new))
+    print("  codex: notify %s %s%s" % ("removed:" if remove else "set in", path,
+                                         " (backup %s)" % b if b else ""))
+
+
+def tmux_conf_path():
+    for p in (os.path.join(HOME, ".tmux.conf"),
+              os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "tmux", "tmux.conf")):
+        if os.path.exists(p):
+            return p
+    return os.path.join(HOME, ".tmux.conf")
+
+
+def tmux_install(remove=False):
+    if not shutil.which("tmux"):
+        print("  tmux: not installed (alerts still work outside tmux)")
+        return
+    m = re.search(r"(\d+)\.(\d+)", run(["tmux", "-V"]))
+    ver = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    path = tmux_conf_path()
+    if remove:
+        if block_set(path, None):
+            print("  tmux: block removed from %s" % path)
+        return
+    if ver < (3, 3):
+        print("  tmux %d.%d has no allow-passthrough; using the direct client-tty route" % ver)
+        return
+    val = "all" if ver >= (3, 4) else "on"
+    changed = block_set(path, ["# Let boxes-hook pass desktop-notification escapes to the outer terminal.",
+                               "set -gq allow-passthrough %s" % val])
+    print("  tmux: allow-passthrough %s %s %s" % (val, "written to" if changed else "already in", path))
+    if os.environ.get("BOXES_HOOK_NO_LIVE") != "1" and run(["tmux", "list-sessions"]):
+        run(["tmux", "set-option", "-gq", "allow-passthrough", val])
+        print("  tmux: applied to the running server")
+
+
+def cmd_install(argv):
+    opts = set(a for a in argv if a.startswith("--"))
+    name = argv[argv.index("--name") + 1] if "--name" in argv and argv.index("--name") + 1 < len(argv) else ""
+    me = os.path.realpath(sys.argv[0])
+    if me != os.path.realpath(BIN):
+        os.makedirs(os.path.dirname(BIN), exist_ok=True)
+        shutil.copyfile(me, BIN)
+    os.chmod(BIN, 0o755)
+    link = os.path.join(os.path.dirname(BIN), "boxes-done")
+    if not os.path.lexists(link):
+        os.symlink("boxes-hook", link)
+    os.makedirs(CONF_DIR, exist_ok=True)
+    cf = os.path.join(CONF_DIR, "hook.conf")
+    if name:
+        old = ""
+        if os.path.exists(cf):
+            with open(cf) as f:
+                old = f.read()
+        kept = [l for l in old.split("\n") if l.strip() and not l.startswith("name=")]
+        atomic_write(cf, "\n".join(["name=" + re.sub(r"[^A-Za-z0-9_.-]", "-", name)] + kept) + "\n")
+    print("boxes-hook installed as %s (box name: %s)" % (BIN, conf()["name"]))
+    if "--no-claude" not in opts:
+        claude_install()
+    if "--no-codex" not in opts:
+        codex_install()
+    if "--no-tmux" not in opts:
+        tmux_install()
+    atomic_write(SNIPPET, PRECMD)
+    src = ['[ -r "%s" ] && . "%s"' % (SNIPPET, SNIPPET)]
+    for rc in (".bashrc", ".zshrc"):
+        p = os.path.join(HOME, rc)
+        if "--precmd" in opts:
+            if os.path.exists(p) and block_set(p, src, create=False):
+                print("  shell: long-command alerts enabled in ~/%s (new shells)" % rc)
+        elif os.path.exists(p) and MARK_A in open(p).read():
+            pass  # keep an earlier opt-in
+    if "--precmd" not in opts:
+        print("  shell: long-command alerts are opt-in: re-run with --precmd, or use `cmd; boxes-done`")
+    return 0
+
+
+def cmd_uninstall():
+    claude_install(remove=True)
+    codex_install(remove=True)
+    tmux_install(remove=True)
+    for rc in (".bashrc", ".zshrc"):
+        if block_set(os.path.join(HOME, rc), None):
+            print("  shell: block removed from ~/%s" % rc)
+    for p in (SNIPPET, os.path.join(os.path.dirname(BIN), "boxes-done")):
+        if os.path.lexists(p):
+            os.unlink(p)
+    print("boxes-hook: hooks removed (script and ~/.config/boxes/hook.conf kept; backups kept)")
+    return 0
+
+
+def cmd_status():
+    c = conf()
+    print("box name     %s" % c["name"])
+    print("mode         %s" % c["mode"])
+    try:
+        with open(claude_settings_path()) as f:
+            hooks = json.load(f).get("hooks", {})
+        evs = [e for e in CLAUDE_EVENTS if any(isinstance(g, dict) and is_ours(g) for g in hooks.get(e, []))]
+    except (OSError, ValueError, AttributeError):
+        evs = []
+    print("claude hooks %s" % (", ".join(evs) or "not installed"))
+    tm = tmux_info()
+    if tm:
+        print("tmux pane    %s:%s.%s  passthrough=%s  clients=%d" %
+              (tm["session"], tm["window"], tm["pane"], tm["passthrough"], len(tm["clients"])))
+    else:
+        print("tmux pane    (not inside tmux)  tty=%s" % (ancestor_tty() or "none"))
+    return 0
+
+
+def main():
+    argv = sys.argv[1:]
+    if os.path.basename(sys.argv[0]) == "boxes-done":
+        return cmd_done(argv)
+    cmd = argv.pop(0) if argv else "help"
+    if cmd == "claude":
+        return cmd_claude()
+    if cmd == "codex":
+        return cmd_codex(argv)
+    if cmd == "done":
+        return cmd_done(argv)
+    if cmd == "emit" and len(argv) >= 2:
+        r = deliver(argv[0], argv[1])
+        print("sent via " + r if r else "no terminal to notify")
+        return 0 if r else 1
+    if cmd == "test":
+        r = notify_event("test", "done", os.getcwd(), "boxes alerts work")
+        print("sent via " + r if r else "no terminal to notify (run this inside the box's tmux session)")
+        return 0 if r else 1
+    if cmd == "agents":
+        return cmd_agents() or 0
+    if cmd == "install":
+        return cmd_install(argv)
+    if cmd == "uninstall":
+        return cmd_uninstall()
+    if cmd == "status":
+        return cmd_status()
+    print(__doc__.strip())
+    return 0 if cmd in ("help", "-h", "--help") else 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:  # a hook must never break the agent that called it
+        if os.environ.get("BOXES_HOOK_DEBUG"):
+            raise
+        sys.stderr.write("boxes-hook: %s\n" % e)
+        sys.exit(0)

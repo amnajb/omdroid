@@ -1,0 +1,75 @@
+#!/bin/bash
+# boxes-toast — tablet side of boxes alerts. foot runs this for every desktop-notification
+# escape sequence (OSC 777/99) a terminal window receives; see the "boxes notifications"
+# block in ~/.config/foot/foot.ini.
+#
+#   boxes-toast --window-title <t> --title <t> --body <b> [--urgency low|normal|critical]
+#   boxes-toast --focus <window title>      (what a click on the toast runs)
+#
+# The toast goes to the Omarchy notification deck (top right). Clicking it focuses the
+# terminal window the alert came from. Nothing is shown when that window already has focus.
+self=$(readlink -f "$0")
+# Started outside the session (e.g. boxes-notifyd from an ssh login)? Borrow the session's
+# D-Bus and Hyprland addresses from a process of the running session.
+if [[ -z ${DBUS_SESSION_BUS_ADDRESS:-} || -z ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then
+  hp=
+  for p in $(pgrep -x quickshell; pgrep -x foot; pgrep -x Hyprland); do  # no -u: uids differ under proot
+    grep -qa DBUS_SESSION_BUS_ADDRESS "/proc/$p/environ" 2>/dev/null && { hp=$p; break; }
+  done
+  if [[ -n $hp ]]; then
+    while IFS= read -r -d '' kv; do
+      case $kv in
+        DBUS_SESSION_BUS_ADDRESS=*|HYPRLAND_INSTANCE_SIGNATURE=*|WAYLAND_DISPLAY=*|XDG_RUNTIME_DIR=*)
+          n=${kv%%=*}; [[ -z ${!n:-} ]] && export "$kv" ;;
+      esac
+    done < "/proc/$hp/environ"
+  fi
+fi
+wtitle="" title="" body="" urgency=normal
+
+focus_window(){
+  local addr
+  # exact title first; then any window of that box ("box: mybox" matches "box: mybox · api")
+  addr=$(hyprctl clients -j 2>/dev/null | jq -r --arg t "$1" \
+    '([.[] | select(.title == $t)] + [.[] | select(.title | startswith($t + " · "))])[0].address // empty')
+  [[ -n $addr ]] || return 1
+  hyprctl dispatch "hl.dsp.focus({ window = \"address:$addr\" })" >/dev/null 2>&1 ||
+    hyprctl dispatch focuswindow "address:$addr" >/dev/null 2>&1
+}
+
+while (($#)); do
+  case $1 in
+    --focus) focus_window "${2:-}"; exit ;;
+    --window-title) wtitle=${2:-}; shift ;;
+    --title) title=${2:-}; shift ;;
+    --body) body=${2:-}; shift ;;
+    --urgency) urgency=${2:-normal}; shift ;;
+  esac
+  shift
+done
+[[ -n $title ]] || exit 0
+# Troubleshooting: `touch ~/.cache/boxes/toast-debug` logs every call to ~/.cache/boxes/toast.log
+dbg=${XDG_CACHE_HOME:-$HOME/.cache}/boxes
+[[ -e $dbg/toast-debug ]] && printf '%s window=[%s] title=[%s] body=[%s]\n' "$(date +%T)" "$wtitle" "$title" "$body" >> "$dbg/toast.log"
+case $urgency in low|normal|critical) ;; *) urgency=normal ;; esac
+# OSC 777 carries no urgency: an agent waiting for you (✋) or failing (✖) is raised to critical.
+[[ $urgency == normal && ( $title == "✋"* || $title == "✖"* ) ]] && urgency=critical
+
+# foot already skips focused windows (inhibit-when-focused); this covers the TCP route.
+if [[ -n $wtitle ]] && command -v hyprctl >/dev/null && command -v jq >/dev/null; then
+  act=$(hyprctl activewindow -j 2>/dev/null | jq -r '.title // empty')
+  [[ $act == "$wtitle" || $act == "$wtitle · "* ]] && exit 0
+fi
+
+send(){
+  if command -v omarchy-notification-send >/dev/null; then
+    if [[ -n $wtitle ]]; then
+      omarchy-notification-send --app-name boxes -u "$urgency" -g "󰆍" "$title" "$body" --exec "$self" --focus "$wtitle"
+    else
+      omarchy-notification-send --app-name boxes -u "$urgency" -g "󰆍" "$title" "$body"
+    fi
+  else
+    notify-send -a boxes -u "$urgency" -- "$title" "$body"
+  fi
+}
+if [[ -e $dbg/toast-debug ]]; then send >> "$dbg/toast.log" 2>&1; echo "  sent rc=$?" >> "$dbg/toast.log"; else send; fi

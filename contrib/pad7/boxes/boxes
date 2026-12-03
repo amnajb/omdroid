@@ -90,9 +90,9 @@ hooks(){ # alerts when an agent/command on a box finishes: see boxes-hook, boxes
       ssh "$b" "$RPATH; ~/.local/bin/boxes-hook install --name '$b'$extra" ;;
     status|uninstall)
       ssh "$b" "$RPATH; ~/.local/bin/boxes-hook $sub" ;;
-    test) # fire a test alert from the first pane of the box's tmux session
-      ssh "$b" "$RPATH; s='${BOXES_SESSION:-main}'"'; p=$(tmux list-panes -t "$s" -F "#{pane_id}" 2>/dev/null | head -1)
-        [ -n "$p" ] || { echo "no tmux session \"$s\" on this box: open it first (boxes '"$b"')"; exit 1; }
+    test) # fire a test alert from a pane of the box's attached tmux session (else any session)
+      ssh "$b" "$RPATH"'; p=$(tmux list-panes -a -F "#{session_attached} #{pane_id}" 2>/dev/null | sort -rn | head -1 | cut -d" " -f2)
+        [ -n "$p" ] || { echo "no tmux session on this box: open it first (boxes '"$b"')"; exit 1; }
         TMUX="$(tmux display-message -p -t "$p" "#{socket_path},#{pid},0")" TMUX_PANE="$p" ~/.local/bin/boxes-hook test' ;;
     mode)
       local m=${1:-}; [[ $m == osc || $m == tcp ]] || die "usage: boxes hooks mode <name> osc|tcp"

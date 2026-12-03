@@ -57,8 +57,22 @@ for how Omarchy itself is organised, then apply these overrides.
 ## Remote Linux boxes
 
 `boxes` (Super+Shift+R, or "Boxes" in the launcher) opens SSH sessions to the user's tailnet
-machines: one tiled terminal per box, attached to a persistent remote `tmux new -A -s main`,
-auto-reconnecting after sleep/Wi-Fi drops. Hosts live in `~/.config/boxes/hosts`
+machines: one tiled terminal per box (`box: <name> · <session>`), attached directly to one of the box's
+own tmux sessions (picker when several, `boxes <box>:<session>`; never nested tmux), auto-reconnecting after sleep/Wi-Fi drops. Hosts live in `~/.config/boxes/hosts`
 (`boxes add <name> <user>`, `boxes key <name>`, `boxes ls`); `~/.ssh/config.d/boxes` is generated.
-SSH uses tailnet IPs and ControlMaster sockets in `~/.ssh/cm/`. Heavy builds/containers belong
+SSH uses tailnet IPs; no ControlMaster (its sockets do not work under proot). Heavy builds/containers belong
 on a box, not on the tablet.
+
+Alerts: `boxes hooks install <box>` (or `--local`) installs `boxes-hook` on the box; when
+Claude Code/codex there finishes, needs input or fails, a toast appears top-right on the tablet
+and a click focuses that box's window (escape sequence OSC 777 through tmux/ssh to foot, which
+runs `boxes-toast`; foot side set up by `boxes-foot-setup`). `cmd; boxes-done "text"` announces
+any long command. Do not hand-edit the marked `boxes hooks` / `boxes notifications` blocks.
+
+Companions, all in `~/.local/bin`:
+- `agents` (Super+Shift+J): every Claude/codex session across boxes with state
+  (running/waiting/done), live pane preview, Enter jumps to it. `agents ls` for plain text.
+- `peek` (Super+Shift+L): pick a listening port on a box and open it as a local app window
+  (ssh tunnel to `http://localhost:<port>`). `peek ls`, `peek stop`.
+- `mq` (Super+Shift+K; Super+N = quick spark): MarQo attention list, approvals waiting,
+  capture ideas. Token in `~/.config/mq/config` (600), set with `mq login`; never print it.

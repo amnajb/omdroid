@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=MarQo Quick
+Comment=What needs you in MarQo, approvals, quick-capture a spark
+Exec=sh -c 'omarchy-launch-terminal "$HOME/.local/bin/mq"'
+Icon=accessories-text-editor
+Terminal=false
+Categories=Utility;

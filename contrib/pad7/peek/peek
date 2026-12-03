@@ -1,0 +1,132 @@
+#!/bin/bash
+# peek — open a dev server that runs on a box as a local app window.
+#
+#   peek                 pick a box (skipped when the focused window is a "box: <name>"
+#                        terminal), then pick one of the TCP ports listening there
+#   peek <box>           pick a port on that box
+#   peek <box> <port>    open it directly
+#   peek ls              forwards that are up
+#   peek stop [port|all] close a forward (default: pick)
+#
+# A port bound to localhost on the box is tunnelled (ssh -N -L, same local port when it is
+# free) and opened as http://localhost:<port>, so cookies/OAuth redirects written for
+# localhost keep working. A port bound to all interfaces is opened straight over the tailnet.
+# The tunnel stays up until `peek stop` (or the box goes away); it is not tied to a window.
+set -uo pipefail
+CONF=${XDG_CONFIG_HOME:-$HOME/.config}/boxes/hosts
+RUN=${XDG_CACHE_HOME:-$HOME/.cache}/peek; mkdir -p "$RUN"
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=6)
+SKIP=${PEEK_SKIP_PORTS:-22 25 53 111 631 5355 41641}   # never web apps
+die(){ echo "peek: $*" >&2; exit 1; }
+field(){ awk -v n="$1" -v f="$2" '$1==n{print $f; exit}' "$CONF" 2>/dev/null; }
+
+# Lines "port<TAB>scope<TAB>process", scope = local (loopback only) or open (any interface).
+remote_ports(){ # runs on the box; ss on Linux, lsof on macOS
+  "${SSH[@]}" "$1" 'PATH=$PATH:/usr/sbin:/sbin
+    if command -v ss >/dev/null 2>&1; then ss -Hltnp 2>/dev/null | awk "{a=\$4; \$1=\$2=\$3=\$4=\$5=\"\"; print a \"\t\" \$0}"
+    else lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk "NR>1{print \$9 \"\t\" \$1}"; fi' | parse_ports
+}
+parse_ports(){
+  awk -F'\t' -v skip="$SKIP" 'BEGIN{n=split(skip,a," "); for(i=1;i<=n;i++) no[a[i]]=1}
+    { addr=$1; port=addr; sub(/.*:/,"",port); host=addr; sub(/:[0-9]+$/,"",host)
+      if (port !~ /^[0-9]+$/ || no[port]) next
+      scope=(host ~ /^(127\.|\[::1\]|localhost|\[::ffff:127\.)/) ? "local" : "open"
+      proc=$2; if (match(proc, /\(\("[^",]+/)) proc=substr(proc, RSTART+3, RLENGTH-3); gsub(/^ +| +$/, "", proc)
+      if (proc=="") proc="?"
+      key=port; if (!(key in seen) || scope=="open") { seen[key]=1; sc[key]=scope; pr[key]=proc } }
+    END{ for (k in seen) print k "\t" sc[k] "\t" pr[k] }' | sort -n
+}
+
+free_port(){ # first free local port starting at $1
+  local p=$1
+  while (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; do p=$((p+1)); done
+  echo "$p"
+}
+
+open_url(){
+  echo "peek: opening $1"
+  if command -v omarchy-launch-webapp >/dev/null; then setsid -f omarchy-launch-webapp "$1" >/dev/null 2>&1
+  elif command -v xdg-open >/dev/null; then setsid -f xdg-open "$1" >/dev/null 2>&1
+  fi
+}
+
+forward(){ # <box> <port> <scope>
+  local b=$1 port=$2 scope=${3:-local} f lp pid
+  if [[ $scope == open ]]; then open_url "http://$(field "$b" 3):$port"; return; fi
+  for f in "$RUN"/*.fwd; do   # reuse a live tunnel to the same box:port
+    [[ -e $f ]] || continue
+    read -r fb fp lp pid < "$f"
+    if [[ $fb == "$b" && $fp == "$port" ]] && kill -0 "$pid" 2>/dev/null; then open_url "http://localhost:$lp"; return; fi
+  done
+  lp=$(free_port "$port")
+  setsid -f "${SSH[@]}" -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+    -N -L "127.0.0.1:$lp:127.0.0.1:$port" "$b" </dev/null >/dev/null 2>"$RUN/$lp.err"
+  for _ in $(seq 1 40); do
+    (exec 3<>"/dev/tcp/127.0.0.1/$lp") 2>/dev/null && break; sleep 0.2
+  done
+  pid=$(pgrep -f -- "-L 127.0.0.1:$lp:127.0.0.1:$port $b" | head -1)
+  [[ -n $pid ]] || die "tunnel to $b:$port did not come up: $(cat "$RUN/$lp.err" 2>/dev/null)"
+  echo "$b $port $lp $pid" > "$RUN/$lp.fwd"; rm -f "$RUN/$lp.err"
+  [[ $lp == "$port" ]] || echo "peek: local port $port is busy, using $lp"
+  open_url "http://localhost:$lp"
+}
+
+list(){
+  local f any=0
+  for f in "$RUN"/*.fwd; do
+    [[ -e $f ]] || continue
+    read -r b port lp pid < "$f"
+    if kill -0 "$pid" 2>/dev/null; then printf 'localhost:%-6s -> %s:%s  (pid %s)\n' "$lp" "$b" "$port" "$pid"; any=1; else rm -f "$f"; fi
+  done
+  (( any )) || echo "no forwards are up"
+}
+
+stop(){
+  local what=${1:-} f
+  if [[ -z $what ]]; then
+    command -v fzf >/dev/null || die "usage: peek stop <local port>|all"
+    what=$(list | grep '^localhost' | fzf --reverse --prompt='stop> ' | sed 's/^localhost:\([0-9]*\).*/\1/'); [[ -n $what ]] || return 0
+  fi
+  for f in "$RUN"/*.fwd; do
+    [[ -e $f ]] || continue
+    read -r b port lp pid < "$f"
+    if [[ $what == all || $what == "$lp" ]]; then kill "$pid" 2>/dev/null; rm -f "$f"; echo "closed localhost:$lp -> $b:$port"; fi
+  done
+}
+
+focused_box(){ # box name when the focused window is a boxes terminal
+  command -v hyprctl >/dev/null && command -v jq >/dev/null || return 0
+  hyprctl activewindow -j 2>/dev/null | jq -r '.title // empty' | sed -n 's/^box: \([^ ]*\).*/\1/p'
+}
+
+pick_box(){
+  awk '!/^#/ && NF>=3 && $2!="?"{print $1}' "$CONF" 2>/dev/null |
+    fzf --reverse --height=100% --prompt='peek on box> ' --header='Enter: list its listening ports'
+}
+
+case ${1:-} in
+  -h|--help|help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit ;;
+  ls|list) list; exit ;;
+  stop) stop "${2:-}"; exit ;;
+  ports) remote_ports "${2:?usage: peek ports <box>}"; exit ;;
+esac
+b=${1:-}; port=${2:-}
+if [[ -z $b ]]; then
+  b=${PEEK_BOX:-$(focused_box)}
+  [[ -n $b && -n $(field "$b" 1) ]] || { command -v fzf >/dev/null || die "fzf missing"; b=$(pick_box); }
+  [[ -n $b ]] || exit 0
+fi
+[[ -n $(field "$b" 1) ]] || die "unknown box '$b' (see: boxes ls)"
+if [[ -n $port ]]; then
+  scope=$(remote_ports "$b" | awk -F'\t' -v p="$port" '$1==p{print $2}')
+  [[ -n $scope ]] || die "nothing listens on $b:$port"
+  forward "$b" "$port" "$scope"; exit
+fi
+command -v fzf >/dev/null || die "fzf missing (or: peek <box> <port>)"
+ports=$(remote_ports "$b") || true
+[[ -n $ports ]] || die "$b: no listening TCP ports found (or the box is unreachable)"
+sel=$(printf '%s\n' "$ports" | awk -F'\t' '{printf "%-6s %-6s %s\n",$1,$2,$3}' |
+  fzf --reverse --height=100% --prompt="$b port> " --header='PORT   SCOPE  PROCESS      (local = tunnelled, open = direct over the tailnet)') || exit 0
+read -r port scope _ <<< "$sel"
+forward "$b" "$port" "$scope"
+sleep 1
