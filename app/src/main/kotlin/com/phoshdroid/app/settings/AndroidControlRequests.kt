@@ -5,7 +5,10 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.attribute.BasicFileAttributes
 
-/** A private, bounded mailbox. The guest can request settings pages, never commands or intents. */
+/**
+ * A private, bounded mailbox. The guest can request settings pages and the fixed apps of
+ * [AndroidApps] by key, never commands, packages or intents.
+ */
 class AndroidControlRequests(private val directory: File) {
     /**
      * Serves at most one request and deletes the rest, so a looping guest cannot open a page per
@@ -99,7 +102,9 @@ class AndroidControlRequests(private val directory: File) {
         private const val MAX_DEPTH = 4
 
         fun parse(text: String): String? = text.trim().takeIf {
-            text.length <= 32 && (it in actions || it == "media-mute" || it == "media-unmute" || MediaVolume.requestedPercent(it) != null)
+            text.length <= 32 &&
+                (it in actions || it == "media-mute" || it == "media-unmute" ||
+                    MediaVolume.requestedPercent(it) != null || AndroidApps.key(it) != null)
         }
     }
 }

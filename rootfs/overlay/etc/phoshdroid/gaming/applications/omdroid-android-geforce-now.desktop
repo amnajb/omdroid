@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=GeForce NOW (Android)
+Comment=NVIDIA cloud gaming in the Android app
+Exec=omdroid-gaming android-app geforce-now
+Icon=applications-games
+Terminal=false
+Categories=Game;
+Keywords=cloud;gaming;nvidia;gfn;

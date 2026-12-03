@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=RetroArch (Android)
+Comment=Native Android RetroArch: full GPU speed and controllers
+Exec=omdroid-gaming android-app retroarch
+Icon=applications-games
+Terminal=false
+Categories=Game;
+Keywords=retro;emulator;android;

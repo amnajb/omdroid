@@ -194,6 +194,9 @@ class AndroidControls(
         watchRequests()
         wifiNetworks.start()
         bluetooth.start()
+        // Which apps this build opens for the guest (AndroidApps): a guest that does not find
+        // the file knows the host predates the app mailbox and falls back to telling the user.
+        runCatching { writeSnapshot(directory, AndroidApps.CAPABILITY_FILE, AndroidApps.capabilities()) }
         publishNow()
         main.postDelayed(refresh, AndroidState.REFRESH_MS)
     }
@@ -210,6 +213,7 @@ class AndroidControls(
         bluetooth.stop()
         state.clear()
         File(directory, "state.json").delete()
+        File(directory, AndroidApps.CAPABILITY_FILE).delete()
     }
 
     private fun register() {
@@ -381,7 +385,22 @@ class AndroidControls(
         return fields
     }
 
+    /** Opens one of the fixed Android apps of [AndroidApps], or its web or store page. */
+    private fun openApp(key: String) {
+        try {
+            val intent = AndroidApps.intent(context, key) ?: return
+            DisplayLaunch.start(context, intent, displayId)
+        } catch (error: Exception) {
+            warn("Android app unavailable: $key", error)
+            Toast.makeText(context, R.string.android_settings_unavailable, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun open(action: String) {
+        AndroidApps.key(action)?.let {
+            openApp(it)
+            return
+        }
         if (action == "wifi-name") {
             requestWifiName()
             return

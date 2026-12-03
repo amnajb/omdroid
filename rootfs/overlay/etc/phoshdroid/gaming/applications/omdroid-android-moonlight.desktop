@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Moonlight (Android)
+Comment=Stream games from a PC running Sunshine
+Exec=omdroid-gaming android-app moonlight
+Icon=applications-games
+Terminal=false
+Categories=Game;
+Keywords=moonlight;sunshine;stream;

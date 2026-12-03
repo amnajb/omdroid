@@ -1,0 +1,56 @@
+#!/bin/bash
+# omdroid-retroarch [retroarch args]   (also installed as `retroarch`)
+#
+# Starts the user-level RetroArch that omdroid-install-gaming-retroarch put in
+# ~/.local/share/omdroid-gaming/retroarch, with the video driver that works in this session.
+#
+# The driver comes from ~/.config/omdroid/gaming.env:
+#   OMDROID_RETROARCH_VIDEO=gl|glcore|vulkan|sdl2|software   your choice, always wins
+#   OMDROID_RETROARCH_VIDEO_PROBED=...                       written by `omdroid-gaming probe`
+# `software` is GL on llvmpipe (CPU): slow, but it needs no GPU node. `sdl2` needs no GL at all.
+# The choice is passed with --appendconfig, so retroarch.cfg stays yours.
+ROOT=${OMDROID_RETROARCH_ROOT:-$HOME/.local/share/omdroid-gaming/retroarch}
+BIN=$ROOT/retroarch
+ENV_FILE=$HOME/.config/omdroid/gaming.env
+
+if [ ! -x "$BIN" ]; then
+    msg="RetroArch is not installed. Use Install > Gaming > RetroArch."
+    omarchy-notification-send -u normal "RetroArch" "$msg" > /dev/null 2>&1 || true
+    echo "omdroid-retroarch: $msg" >&2
+    exit 1
+fi
+
+if [ -f "$ENV_FILE" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$ENV_FILE"
+    set +a
+fi
+video=${OMDROID_RETROARCH_VIDEO:-${OMDROID_RETROARCH_VIDEO_PROBED:-gl}}
+
+case $video in
+    software)
+        export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe MESA_LOADER_DRIVER_OVERRIDE=swrast
+        unset VK_ICD_FILENAMES
+        video=gl ;;
+    gl | glcore | vulkan | sdl2) ;;
+    *) video=gl ;;
+esac
+
+append=${XDG_RUNTIME_DIR:-/tmp}/omdroid-retroarch-append.cfg
+printf 'video_driver = "%s"\n' "$video" > "$append" 2> /dev/null || append=""
+# Keyboard, mouse and touch come from the compositor: RetroArch's default `udev` input driver
+# reads /dev/input, which Android denies, and would leave the game without a keyboard.
+# (RetroArch writes appended keys back to retroarch.cfg on exit; this file wins every start.)
+if [ -n "$append" ] && [ -n "${WAYLAND_DISPLAY:-}" ] && ! [ -r "$(ls /dev/input/event* 2> /dev/null | head -1)" ]; then
+    printf 'input_driver = "wayland"\n' >> "$append"
+fi
+
+# The session's audio server is the host PulseAudio; a shell without the session env still finds it.
+: "${PULSE_SERVER:=tcp:127.0.0.1:4715}"
+export PULSE_SERVER
+
+if [ -n "$append" ]; then
+    exec "$BIN" --appendconfig "$append" "$@"
+fi
+exec "$BIN" "$@"

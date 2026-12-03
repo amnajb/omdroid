@@ -1,0 +1,120 @@
+#!/bin/bash
+# omdroid-games-retro-install [core path-to-game]
+#
+# Omdroid's version of omarchy-games-retro-install: a launcher entry for one RetroArch game.
+# Upstream looks for cores in /usr/lib/libretro and runs the packaged `retroarch`; here the
+# cores are the user-level ones of omdroid-install-gaming-retroarch and the game starts
+# through omdroid-retroarch (which picks the working video driver).
+#
+#   omdroid-games-retro-install                    pick a core, then a ROM, from menus
+#   omdroid-games-retro-install snes9x ~/Games/roms/snes/game.sfc
+set -e
+
+ROOT=${OMDROID_RETROARCH_ROOT:-$HOME/.local/share/omdroid-gaming/retroarch}
+CORES=$ROOT/cores
+INFO=$ROOT/info
+
+notify() { omarchy-notification-send -g 󰯉 "$1" "$2" > /dev/null 2>&1 || echo "$1: $2"; }
+
+# "System name (core)" for every installed core, named from its .info file.
+list_cores() {
+    local so core name
+    for so in "$CORES"/*_libretro.so; do
+        [ -f "$so" ] || continue
+        core=${so##*/}
+        core=${core%_libretro.so}
+        name=$(sed -n 's/^display_name *= *"\(.*\)"/\1/p' "$INFO/${core}_libretro.info" 2> /dev/null | head -1)
+        printf '%s (%s)\n' "${name:-$core}" "$core"
+    done | sort
+}
+
+if (($# == 0)); then
+    mapfile -t cores < <(list_cores)
+    if ((${#cores[@]} == 0)); then
+        notify "No RetroArch cores found" "Install > Gaming > RetroArch first"
+        exit 1
+    fi
+    core=$(omarchy-menu-select "RetroArch core" "${cores[@]}") || exit 0
+    [[ -n $core ]] || exit 0
+    core="${core##*(}"
+    core="${core%)}"
+    game_path=$(omarchy-menu-file "Retro game" "$HOME/Games/roms" "7z bin ccd chd cue dmg elf fds gb gba gbc iso lha m3u md n64 nds nes pbp sfc smc swc zip z64") || exit 0
+    [[ -n $game_path ]] || exit 0
+elif (($# == 2)); then
+    core="$1"
+    game_path="$2"
+else
+    echo "Usage: omdroid-games-retro-install [core path-to-game]"
+    echo "Example: omdroid-games-retro-install snes9x ~/Games/roms/snes/game.sfc"
+    exit 1
+fi
+
+if [[ ! -f $game_path ]]; then
+    echo "Game not found: $game_path"
+    exit 1
+fi
+if [[ $core == */* ]]; then
+    core_path="$core"
+else
+    core_path="$CORES/${core}_libretro.so"
+fi
+if [[ ! -f $core_path ]]; then
+    echo "Core not found: $core_path"
+    exit 1
+fi
+core_path=$(realpath -- "$core_path")
+game_path=$(realpath -- "$game_path")
+
+desktop_string_escape() {
+    local value="$1"
+    value=${value//\\/\\\\}
+    value=${value//$'\t'/\\t}
+    value=${value//$'\r'/\\r}
+    value=${value//$'\n'/\\n}
+    [[ $value == " "* ]] && value="\\s${value# }"
+    printf '%s' "$value"
+}
+
+desktop_exec_arg() {
+    local value="$1"
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    value=${value//\`/\\\`}
+    value=${value//\$/\\\$}
+    value=${value//%/%%}
+    printf '"%s"' "$value"
+}
+
+game_name=$(printf '%s' "${game_path##*/}" | sed 's/\.[^.]*$//; s/[[:space:]]*([^)]*)//g; s/[[:space:]]\+/ /g; s/^ //; s/ $//')
+[[ -n $game_name ]] || game_name="${game_path##*/}"
+desktop_id=$(printf '%s' "$game_name" | tr '[:upper:]' '[:lower:]' | tr -cs '[:alnum:]' '-' | sed 's/^-//; s/-$//')
+[[ -n $desktop_id ]] || desktop_id="retroarch-$(printf '%s' "$game_path" | md5sum | cut -c1-12)"
+desktop_dir="$HOME/.local/share/applications"
+desktop_file="$desktop_dir/$desktop_id.desktop"
+mkdir -p "$desktop_dir"
+
+wrapper=$(command -v omdroid-retroarch || echo "$HOME/.local/bin/omdroid-retroarch")
+icon="${OMARCHY_PATH:-/usr/share/omarchy}/applications/icons/Retro Gaming.png"
+[[ -f $icon ]] || icon=retroarch
+
+name_field=$(desktop_string_escape "$game_name")
+comment_field=$(desktop_string_escape "Play $game_name with RetroArch")
+exec_field=$(desktop_string_escape "$(desktop_exec_arg "$wrapper") -L $(desktop_exec_arg "$core_path") $(desktop_exec_arg "$game_path")")
+
+cat > "$desktop_file" << EOF
+[Desktop Entry]
+Version=1.0
+Name=$name_field
+Comment=$comment_field
+Exec=$exec_field
+Terminal=false
+Type=Application
+Icon=$icon
+StartupNotify=true
+Categories=Game;Emulator;
+EOF
+
+chmod +x "$desktop_file"
+update-desktop-database "$desktop_dir" &> /dev/null || true
+
+notify "$game_name installed" "Start it from the app launcher"

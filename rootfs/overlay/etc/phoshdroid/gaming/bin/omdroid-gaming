@@ -1,0 +1,203 @@
+#!/bin/bash
+# omdroid-gaming <command> [args]
+#
+# Gaming on Omdroid (Omarchy under proot inside an Android app). The guest has a working GPU
+# path (patched Mesa on /dev/kgsl-3d0) but no kernel input devices, no x86, and a CPU-copied
+# display chain, so each upstream Omarchy gaming feature is mapped to what really works here:
+#
+#   android-app <key>   open the native Android app that does the job properly (cloud gaming,
+#                       game streaming, native RetroArch). Needs a host build with the app
+#                       mailbox; an older host gets a notification and the Android home screen.
+#   controllers         where controllers stand, and Android's Bluetooth page to pair one
+#   explain <topic>     why a row of the Gaming menu cannot work here, and what to use instead
+#                       (windows-games, cloud-web, controllers)
+#   probe               measure what this session can do (GPU, Vulkan, input, audio, storage)
+#                       and record the RetroArch video driver to use
+#   keys                the list of android-app keys
+#
+# Nothing here installs packages.
+set -u
+
+STATE_DIR=$HOME/.local/state/omdroid
+CONFIG_ENV=$HOME/.config/omdroid/gaming.env
+BRIDGE=${OMDROID_ANDROID_DIR:-/tmp/omdroid-android}
+
+# key|label|what it is for
+APPS='geforce-now|GeForce NOW|NVIDIA cloud gaming
+xbox|Xbox Cloud Gaming|Xbox Game Pass cloud gaming
+luna|Amazon Luna|Amazon cloud gaming
+boosteroid|Boosteroid|Boosteroid cloud gaming
+steam-link|Steam Link|stream Steam from one of your PCs
+moonlight|Moonlight|stream from a PC running Sunshine
+retroarch|RetroArch (Android)|native RetroArch with full GPU and controller support
+windows-games|Winlator|Windows games on Android (box64 + Wine)'
+
+notify() { # $1 title, $2 body
+    omarchy-notification-send -u normal "$1" "$2" > /dev/null 2>&1 \
+        || notify-send "$1" "$2" > /dev/null 2>&1 \
+        || true
+    # A terminal caller sees the same text.
+    [ -t 1 ] && printf '%s\n%s\n' "$1" "$2"
+    return 0
+}
+
+app_field() { # $1 key, $2 field number
+    printf '%s\n' "$APPS" | awk -F'|' -v k="$1" -v f="$2" '$1 == k { print $f; exit }'
+}
+
+# The host lists the app keys it can launch in <bridge>/apps (one per line). A host without
+# the file predates the app mailbox.
+host_launches() { # $1 key
+    [ -r "$BRIDGE/apps" ] && grep -qxF "$1" "$BRIDGE/apps" 2> /dev/null
+}
+
+send_request() { # $1 one-word request
+    local dir=$BRIDGE/requests tmp
+    [ -d "$dir" ] || return 1
+    tmp=$dir/gaming-$$-$RANDOM.new
+    ( set -o noclobber; printf '%s\n' "$1" > "$tmp" ) 2> /dev/null || return 1
+    mv -f "$tmp" "${tmp%.new}.request" 2> /dev/null || { rm -f "$tmp"; return 1; }
+}
+
+cmd_android_app() {
+    local key=${1:-} label what
+    label=$(app_field "$key" 2)
+    what=$(app_field "$key" 3)
+    if [ -z "$label" ]; then
+        echo "omdroid-gaming: unknown app '$key' (try: omdroid-gaming keys)" >&2
+        return 2
+    fi
+    if host_launches "$key" && send_request "app-$key"; then
+        return 0
+    fi
+    # Older host: it cannot start another app for us. Say what to open and hand the screen back.
+    notify "Open $label in Android" "$what runs as an Android app. Returning to Android: open $label there (install it from the Play Store if it is missing)."
+    if command -v omdroid-session > /dev/null 2>&1; then
+        sleep 2
+        omdroid-session home > /dev/null 2>&1 || true
+    fi
+    return 0
+}
+
+cmd_controllers() {
+    local body
+    if ls /dev/input/js* /dev/input/event* > /dev/null 2>&1 && [ -r "$(ls /dev/input/event* 2> /dev/null | head -1)" ]; then
+        body="Input devices are readable in this session: a paired controller should work in RetroArch and SDL games."
+    else
+        body="Pair the controller in Android (Bluetooth page opens now). Android apps (GeForce NOW, Xbox, Steam Link, Moonlight, RetroArch for Android) use it directly. Desktop apps in Omdroid cannot see controllers yet: Android does not expose input devices to the guest. Use the on-screen pad or a keyboard in RetroArch."
+    fi
+    notify "Controllers on Omdroid" "$body"
+    send_request bluetooth || true
+}
+
+cmd_explain() {
+    case ${1:-} in
+        windows-games)
+            notify "Steam, Lutris, Heroic and Battle.net" "These are x86 programs and this tablet is ARM inside proot: no x86, no Wine with a GPU, no anti-cheat. Stream instead: Steam Link (Android) from a PC with Steam, or Moonlight (Android) from a PC running Sunshine. Both work over Tailscale. For Windows games on the tablet itself use an Android runner such as Winlator." ;;
+        cloud-web)
+            notify "Cloud gaming in the desktop browser" "It loads, but video is decoded on the CPU, every frame is copied through the desktop, and the browser cannot see a controller. Use the Android apps (Install > Gaming) for real play; the web app is fine for touch or keyboard and mouse titles." ;;
+        controllers) cmd_controllers ;;
+        *)
+            echo "usage: omdroid-gaming explain windows-games|cloud-web|controllers" >&2
+            return 2 ;;
+    esac
+}
+
+# --- probe -----------------------------------------------------------------------------
+line() { printf '%-22s %s\n' "$1" "$2"; }
+
+renderer_of() { # prints the first GL/GLES renderer string eglinfo reports for a platform, if any
+    command -v eglinfo > /dev/null 2>&1 || return 1
+    # -p asks for one platform only; without it eglinfo also walks the DRM device platform,
+    # which Android denies noisily and slowly. Older eglinfo has no -p: then parse everything.
+    { timeout 30 eglinfo -B -p "$1" 2> /dev/null || timeout 30 eglinfo -B 2> /dev/null; } | awk -v want="$1" '
+        /platform:$/ { section = tolower($1) }
+        section == want && /renderer:/ { sub(/^[^:]*: */, ""); print; exit }'
+}
+
+cmd_probe() {
+    local out=$STATE_DIR/gaming-probe.txt gl="" vk="" driver=sdl2 note
+    mkdir -p "$STATE_DIR" "${CONFIG_ENV%/*}"
+    {
+        echo "omdroid-gaming probe  $(date '+%F %T')"
+        line "gpu mode" "OMDROID_GPU=${OMDROID_GPU:-unset} OMARCHY_GPU_MODE=${OMARCHY_GPU_MODE:-unset} MESA_LOADER_DRIVER_OVERRIDE=${MESA_LOADER_DRIVER_OVERRIDE:-unset}"
+        if [ -r /dev/kgsl-3d0 ] && [ -w /dev/kgsl-3d0 ]; then
+            line "/dev/kgsl-3d0" "readable and writable (Adreno reachable)"
+        else
+            line "/dev/kgsl-3d0" "NOT usable: everything GL is llvmpipe on the CPU"
+        fi
+        line "gpu model" "$(cat /sys/class/kgsl/kgsl-3d0/gpu_model 2> /dev/null || echo unreadable)"
+        line "wayland" "WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-unset} DISPLAY=${DISPLAY:-unset}"
+
+        gl=$(renderer_of wayland)
+        [ -n "$gl" ] || gl=$(renderer_of surfaceless)
+        line "EGL renderer" "${gl:-none (eglinfo missing or EGL failed)}"
+        if command -v vulkaninfo > /dev/null 2>&1; then
+            vk=$(timeout 20 vulkaninfo --summary 2> /dev/null | awk -F= '/deviceName/ { gsub(/^ +/, "", $2); print $2; exit }')
+        fi
+        line "Vulkan device" "${vk:-none (no ICD, or vulkaninfo missing)}"
+        line "VK_ICD_FILENAMES" "${VK_ICD_FILENAMES:-unset}"
+
+        # Input: what a game could read. Under Android these are normally all denied.
+        local ev n=0 ok=0
+        for ev in /dev/input/event* /dev/input/js*; do
+            [ -e "$ev" ] || continue
+            n=$((n + 1))
+            [ -r "$ev" ] && ok=$((ok + 1))
+        done
+        line "/dev/input" "$n nodes, $ok readable"
+        line "/dev/uinput" "$([ -w /dev/uinput ] && echo writable || echo 'not writable (no virtual devices)')"
+        line "host app mailbox" "$([ -r "$BRIDGE/apps" ] && echo "launches: $(tr '\n' ' ' < "$BRIDGE/apps")" || echo 'not in this host build (Android apps open by hand)')"
+
+        if command -v pactl > /dev/null 2>&1; then
+            line "audio" "PULSE_SERVER=${PULSE_SERVER:-unset}: $(timeout 5 pactl info 2> /dev/null | awk -F': ' '/Server Name/ { print $2 }' | head -1 || true)"
+        else
+            line "audio" "PULSE_SERVER=${PULSE_SERVER:-unset} (pactl not installed, not checked)"
+        fi
+        line "Android storage" "$([ -d "$HOME/Phone" ] && [ -w "$HOME/Phone" ] && echo "$HOME/Phone writable" || echo 'not granted (ROMs and saves stay inside the guest)')"
+        line "chromium" "$(chromium --version 2> /dev/null | head -1 || echo 'not installed')"
+        line "cpu" "$(nproc 2> /dev/null) cores, $(awk '/MemTotal/ { printf "%.1f GB RAM", $2 / 1048576 }' /proc/meminfo 2> /dev/null)"
+        local ra=$HOME/.local/share/omdroid-gaming/retroarch/retroarch
+        if [ -x "$ra" ]; then
+            line "retroarch" "$("$ra" --version 2>&1 | head -1)"
+            line "retroarch needs" "$(ldd "$ra" 2> /dev/null | grep -c 'not found') libraries missing"
+        else
+            line "retroarch" "not installed (Install > Gaming > RetroArch)"
+        fi
+
+        # The RetroArch video driver: a hardware GL renderer wins; Vulkan only when GL is
+        # software and a device exists; otherwise the SDL2 software blitter, which needs no GL.
+        case "$gl" in
+            "" | *llvmpipe* | *softpipe* | *swrast*)
+                if [ -n "$vk" ] && ! printf '%s' "$vk" | grep -qi llvmpipe; then driver=vulkan; else driver=sdl2; fi ;;
+            *) driver=gl ;;
+        esac
+        case $driver in
+            gl) note="hardware GL: 2D systems and PS1 at full speed; N64 and PSP are worth a try" ;;
+            vulkan) note="GL is software but Vulkan has a device: try it, fall back to sdl2 if the window stays black" ;;
+            *) note="no hardware renderer: 8/16-bit systems, GBA and PS1 (software renderer) only" ;;
+        esac
+        line "retroarch video" "$driver ($note)"
+    } 2>&1 | tee "$out"
+
+    driver=$(awk '$1 == "retroarch" && $2 == "video" { print $3; exit }' "$out")
+    # The recorded choice is only a default: a line the user wrote wins.
+    if ! grep -qs '^OMDROID_RETROARCH_VIDEO=' "$CONFIG_ENV"; then
+        touch "$CONFIG_ENV"
+        sed -i '/^# probe: /d; /^OMDROID_RETROARCH_VIDEO_PROBED=/d' "$CONFIG_ENV"
+        printf '# probe: %s\nOMDROID_RETROARCH_VIDEO_PROBED=%s\n' "$(date '+%F %T')" "${driver:-sdl2}" >> "$CONFIG_ENV"
+    fi
+    echo
+    echo "saved: $out"
+}
+
+case ${1:-} in
+    android-app) shift; cmd_android_app "$@" ;;
+    controllers) cmd_controllers ;;
+    explain) shift; cmd_explain "$@" ;;
+    probe) cmd_probe ;;
+    keys) printf '%s\n' "$APPS" | awk -F'|' '{ printf "%-14s %s: %s\n", $1, $2, $3 }' ;;
+    *)
+        sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+        exit 2 ;;
+esac

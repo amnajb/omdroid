@@ -1,0 +1,253 @@
+#!/bin/bash
+# omdroid-install-gaming-retroarch [--payload DIR] [--cores "a b c"] [--no-launch] [--remove]
+#
+# Omdroid's stand-in for omarchy-install-gaming-retroarch. Upstream installs the Arch packages;
+# here that is not safe: the Arch Linux ARM `retroarch` is built against a newer OpenSSL
+# (libssl.so.4) and Qt (Qt_6.12) than the pinned guest image has, and pacman would install it
+# without complaint and leave a binary that cannot start. Upgrading those libraries is the
+# full-upgrade Omdroid forbids. So this installs libretro's own aarch64 build instead, entirely
+# in the user's home, with no pacman:
+#
+#   ~/.local/share/omdroid-gaming/retroarch/   retroarch, cores/, info/, assets/, overlays/, autoconfig/
+#   ~/.config/retroarch/retroarch.cfg          only the keys below are set; the rest stays yours
+#   ~/Games/{roms,bios,saves,states}           on Android storage (~/Phone/Games) when it is granted,
+#                                              so the Android RetroArch app can share ROMs and saves
+#   ~/.local/share/applications/retroarch.desktop
+#
+# The build needs only libraries the image already has (SDL2, Mesa GL/EGL, Wayland, PulseAudio,
+# ALSA, udev, v4l2); the script checks that with ldd and says so if one is missing.
+#
+#   --payload DIR   take retroarch, cores/*.zip, info.zip, autoconfig.zip, overlays.zip and
+#                   assets.zip from DIR when they are there, instead of downloading them
+#   --cores "..."   cores to install (default: a set that runs at full speed on the CPU, plus
+#                   N64 and PSP which need the GPU). More come from RetroArch's own
+#                   Online Updater > Core Downloader.
+#   --no-launch     do not open the ROM folder afterwards
+#   --remove        remove the program, cores and launcher; ROMs, saves and retroarch.cfg stay
+set -u
+
+ROOT=${OMDROID_RETROARCH_ROOT:-$HOME/.local/share/omdroid-gaming/retroarch}
+BUILDBOT=${OMDROID_LIBRETRO_BUILDBOT:-https://buildbot.libretro.com}
+ARCH_PATH=nightly/linux/aarch64
+CFG=$HOME/.config/retroarch/retroarch.cfg
+APPS=$HOME/.local/share/applications
+DEFAULT_CORES="snes9x mgba gambatte genesis_plus_gx nestopia fceumm pcsx_rearmed mednafen_pce_fast picodrive fbneo mupen64plus_next ppsspp 2048 mrboom"
+
+payload=""
+cores=$DEFAULT_CORES
+launch=1
+remove=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        --payload) payload=${2:?--payload needs a directory}; shift 2 ;;
+        --cores) cores=${2:?--cores needs a list}; shift 2 ;;
+        --no-launch) launch=0; shift ;;
+        --remove) remove=1; shift ;;
+        -h | --help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "omdroid-install-gaming-retroarch: unknown option $1" >&2; exit 2 ;;
+    esac
+done
+
+say() { printf '%s\n' "$*"; }
+
+if [ "$remove" = 1 ]; then
+    rm -rf "$ROOT"
+    rm -f "$APPS/retroarch.desktop"
+    update-desktop-database "$APPS" > /dev/null 2>&1 || true
+    say "RetroArch removed. Kept: ~/Games, ~/.config/retroarch."
+    exit 0
+fi
+
+if [ "$(uname -m)" != aarch64 ]; then
+    say "This installs the aarch64 build; this machine is $(uname -m)."
+    exit 1
+fi
+command -v bsdtar > /dev/null 2>&1 || { say "bsdtar (libarchive) is missing; cannot unpack."; exit 1; }
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/omdroid-retroarch.XXXXXX") || exit 1
+trap 'rm -rf "$tmp"' EXIT
+
+# fetch <name in payload> <url> <destination>: the payload copy wins, the network is the fallback.
+fetch() {
+    if [ -n "$payload" ] && [ -s "$payload/$1" ]; then
+        cp "$payload/$1" "$3"
+        return
+    fi
+    curl -fL --retry 3 --connect-timeout 20 --progress-bar -o "$3" "$2"
+}
+
+mkdir -p "$ROOT/cores" "$ROOT/info" "$ROOT/autoconfig" "$ROOT/overlays" "$ROOT/assets" || exit 1
+
+# --- the program -----------------------------------------------------------------------
+say "RetroArch (libretro aarch64 build)..."
+if [ -n "$payload" ] && [ -s "$payload/retroarch" ]; then
+    cp "$payload/retroarch" "$tmp/retroarch"
+else
+    fetch RetroArch.7z "$BUILDBOT/$ARCH_PATH/RetroArch.7z" "$tmp/RetroArch.7z" \
+        && bsdtar -xf "$tmp/RetroArch.7z" -C "$tmp" retroarch
+fi
+if [ ! -s "$tmp/retroarch" ]; then
+    say "Could not get the RetroArch program. Nothing was changed."
+    exit 1
+fi
+chmod 755 "$tmp/retroarch"
+missing=$(ldd "$tmp/retroarch" 2> /dev/null | awk '/not found/ { print $1 }' | tr '\n' ' ')
+if [ -n "$missing" ]; then
+    say "This build needs libraries the guest does not have: $missing"
+    say "Nothing was installed. (Do not fix this with a system upgrade.)"
+    exit 1
+fi
+mv -f "$tmp/retroarch" "$ROOT/retroarch"
+say "  $("$ROOT/retroarch" --version 2>&1 | head -1)"
+
+# --- cores -----------------------------------------------------------------------------
+failed=""
+for core in $cores; do
+    zip=${core}_libretro.so.zip
+    if fetch "cores/$zip" "$BUILDBOT/$ARCH_PATH/latest/$zip" "$tmp/$zip" 2> /dev/null \
+        && bsdtar -xf "$tmp/$zip" -C "$ROOT/cores"; then
+        say "  core $core"
+    else
+        failed="$failed $core"
+    fi
+    rm -f "$tmp/$zip"
+done
+[ -z "$failed" ] || say "  not installed (download failed):$failed"
+
+# --- data: core info, controller profiles, touch overlays, menu assets -------------------
+# Thousands of small files are slow to write through proot, so each archive leaves a stamp
+# (its size) and a rerun skips it when the stamp still matches. Without a payload an existing
+# stamp is trusted: delete $ROOT/.unpacked-* to force a fresh download.
+unpack() { # $1 archive name, $2 destination dir, $3 what, [$4...] only these top-level members
+    local name=$1 dest=$2 what=$3 stamp=$ROOT/.unpacked-$1 size=""
+    shift 3
+    [ -n "$payload" ] && [ -s "$payload/$name" ] && size=$(stat -c %s "$payload/$name")
+    if [ -f "$stamp" ] && { [ -z "$size" ] || [ "$(cat "$stamp")" = "$size" ]; }; then
+        say "  $what (already unpacked)"
+        return
+    fi
+    if fetch "$name" "$BUILDBOT/assets/frontend/$name" "$tmp/$name" && bsdtar -xf "$tmp/$name" -C "$dest" "$@"; then
+        stat -c %s "$tmp/$name" > "$stamp"
+        say "  $what"
+    else
+        say "  $what: not installed (RetroArch's Online Updater can fetch it later)"
+    fi
+    rm -f "$tmp/$name"
+}
+unpack info.zip "$ROOT/info" "core info"
+unpack autoconfig.zip "$ROOT/autoconfig" "controller profiles"
+unpack overlays.zip "$ROOT/overlays" "on-screen gamepads"
+# The menus a touch screen uses (Material UI = glui, Ozone, RGUI), icons and sounds. XMB's
+# ~5900 theme files are left out: Online Updater > Update Assets brings them if wanted.
+unpack assets.zip "$ROOT/assets" "menu assets (glui, ozone, rgui)" glui ozone rgui pkg sounds COPYING
+
+# --- ~/Games -----------------------------------------------------------------------------
+# Android storage is shared with the Android RetroArch app; without the grant, plain dirs.
+mkdir -p "$HOME/Games"
+shared=""
+if [ -d "$HOME/Phone" ] && [ -w "$HOME/Phone" ] && mkdir -p "$HOME/Phone/Games" 2> /dev/null; then
+    shared=$HOME/Phone/Games
+fi
+for d in roms bios saves states; do
+    if [ -e "$HOME/Games/$d" ] || [ -L "$HOME/Games/$d" ]; then
+        continue
+    fi
+    if [ -n "$shared" ] && mkdir -p "$shared/$d" 2> /dev/null; then
+        ln -s "$shared/$d" "$HOME/Games/$d"
+    else
+        mkdir -p "$HOME/Games/$d"
+    fi
+done
+[ -n "$shared" ] && say "  ~/Games/{roms,bios,saves,states} -> Android storage (Games/)" \
+    || say "  ~/Games/{roms,bios,saves,states} inside the guest (grant storage access to share them with Android)"
+
+# --- retroarch.cfg -----------------------------------------------------------------------
+mkdir -p "${CFG%/*}"
+touch "$CFG"
+set_cfg() {
+    local key=$1 value=$2
+    if grep -q "^$key = " "$CFG"; then
+        sed --follow-symlinks -i "s|^$key = .*|$key = \"$value\"|" "$CFG"
+    else
+        printf '%s = "%s"\n' "$key" "$value" >> "$CFG"
+    fi
+}
+# Set once: a value the user changed later is not put back by a reinstall.
+set_default() { grep -q "^$1 = " "$CFG" || printf '%s = "%s"\n' "$1" "$2" >> "$CFG"; }
+
+set_cfg libretro_directory "$ROOT/cores"
+set_cfg libretro_info_path "$ROOT/info"
+set_cfg assets_directory "$ROOT/assets"
+set_cfg overlay_directory "$ROOT/overlays"
+set_cfg joypad_autoconfig_dir "$ROOT/autoconfig"
+set_cfg rgui_browser_directory "$HOME/Games/roms"
+set_cfg system_directory "$HOME/Games/bios"
+set_cfg savefile_directory "$HOME/Games/saves"
+set_cfg savestate_directory "$HOME/Games/states"
+# The in-app Core Downloader, pointed at the same aarch64 builds.
+set_cfg core_updater_buildbot_cores_url "http://buildbot.libretro.com/$ARCH_PATH/latest/"
+set_cfg core_updater_buildbot_assets_url "http://buildbot.libretro.com/assets/"
+
+# GL on the Adreno (patched Mesa, KGSL). omdroid-retroarch overrides this per session from
+# `omdroid-gaming probe`, so the file only carries the sane default.
+set_default video_driver "gl"
+set_default video_fullscreen "false"
+set_default video_vsync "true"
+set_default video_shader_enable "false"
+# Host PulseAudio over TCP: a little more buffer than the 64 ms default.
+set_default audio_driver "pulse"
+set_default audio_latency "96"
+# Touch first: Material UI menu and an on-screen pad, since the guest sees no controller.
+if [ -d "$ROOT/assets/glui" ]; then
+    set_default menu_driver "glui"
+else
+    set_default menu_driver "rgui"
+fi
+overlay=""
+for candidate in gamepads/neo-retropad/neo-retropad.cfg gamepads/flat/retropad.cfg; do
+    [ -f "$ROOT/overlays/$candidate" ] && { overlay=$ROOT/overlays/$candidate; break; }
+done
+if [ -n "$overlay" ]; then
+    set_default input_overlay "$overlay"
+    set_default input_overlay_enable "true"
+    set_default input_overlay_opacity "0.600000"
+    set_default input_overlay_hide_when_gamepad_connected "true"
+fi
+set_default content_show_images "false"
+set_default content_show_video "false"
+set_default menu_show_core_updater "true"
+set_default pause_nonactive "true"
+
+# --- launcher ----------------------------------------------------------------------------
+mkdir -p "$APPS"
+wrapper=$(command -v omdroid-retroarch || echo "$HOME/.local/bin/omdroid-retroarch")
+icon=retroarch
+[ -f "$ROOT/assets/pkg/retroarch.svg" ] && icon=$ROOT/assets/pkg/retroarch.svg
+[ -f "${OMARCHY_PATH:-/usr/share/omarchy}/applications/icons/Retro Gaming.png" ] \
+    && icon="${OMARCHY_PATH:-/usr/share/omarchy}/applications/icons/Retro Gaming.png"
+cat > "$APPS/retroarch.desktop" << EOF
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=RetroArch
+GenericName=Retro game emulators
+Comment=Play classic console games (libretro)
+Exec=$wrapper
+Icon=$icon
+Terminal=false
+StartupNotify=true
+Categories=Game;Emulator;
+Keywords=retro;emulator;games;nes;snes;gba;playstation;
+EOF
+update-desktop-database "$APPS" > /dev/null 2>&1 || true
+
+say ""
+say "Done. Put ROMs in ~/Games/roms and BIOS files in ~/Games/bios, then start RetroArch"
+say "from the app launcher. No ROM yet? Load Core > 2048 or Mr.Boom and Start Core."
+say "Controllers are not visible to desktop apps on Omdroid yet: use the on-screen pad or a"
+say "keyboard (arrows, Z/X, Enter, Right Shift). 'omdroid-gaming probe' picks the video driver."
+
+if [ "$launch" = 1 ]; then
+    command -v folio > /dev/null 2>&1 && setsid folio "$HOME/Games" > /dev/null 2>&1 &
+fi
+exit 0

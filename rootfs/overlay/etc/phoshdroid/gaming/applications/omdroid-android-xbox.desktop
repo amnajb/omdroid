@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Xbox Cloud Gaming (Android)
+Comment=Xbox Game Pass cloud gaming in Android
+Exec=omdroid-gaming android-app xbox
+Icon=applications-games
+Terminal=false
+Categories=Game;
+Keywords=cloud;gaming;xbox;xcloud;gamepass;

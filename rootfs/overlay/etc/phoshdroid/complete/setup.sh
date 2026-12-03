@@ -25,6 +25,8 @@
 #                              the session's text-focus sensor (a rendering change: off)
 #   OMDROID_COMPLETE_AGENTS=0 keep the bundled agent panel's PRoot suppression and
 #                              original launchers (Codex execution consent is separate)
+#   OMDROID_COMPLETE_GAMING=0  leave Install > Gaming as Omarchy ships it and unlink the
+#                              omdroid-gaming tools (docs/fork/gaming.md)
 # Every change is key-level and reversible; the state lives in ~/.local/state/omdroid/complete.
 D=${OMDROID_COMPLETE_DIR:-/etc/phoshdroid/complete}
 BIN=${OMDROID_COMPLETE_BIN:-/usr/local/bin}
@@ -55,7 +57,8 @@ brave=${OMDROID_COMPLETE_BRAVE:-1}
 clipboard=${OMDROID_COMPLETE_CLIPBOARD:-1}
 browser=${OMDROID_COMPLETE_BROWSER:-1}
 agents=${OMDROID_COMPLETE_AGENTS:-1}
-[ "$all" = 0 ] && { power=0; idle=guest; menu=0; terminal=0; terminal_query=0; editor=0; banners=0; clipboard=0; browser=0; agents=0; }
+gaming=${OMDROID_COMPLETE_GAMING:-1}
+[ "$all" = 0 ] && { power=0; idle=guest; menu=0; terminal=0; terminal_query=0; editor=0; banners=0; clipboard=0; browser=0; agents=0; gaming=0; }
 # --- power and session entries -------------------------------------------------
 # The omarchy-* names are links in /usr/local/bin to /usr/share/omarchy/bin (set at image
 # time), so a link here wins over them in PATH and over any keybinding that calls them.
@@ -253,6 +256,46 @@ fi
 say "agents: $agents_operation $agents_result"
 if [ "$agents" = 0 ]; then
     [ "$(readlink "$BIN/omdroid-codex" 2> /dev/null)" = "$D/bin/omdroid-codex" ] && { rm -f "$BIN/omdroid-codex" || setup_failed=1; }
+fi
+
+# --- gaming ------------------------------------------------------------------------------
+# Omarchy's gaming installers assume a PC (pacman packages, x86 launchers, kernel modules).
+# The tools in /etc/phoshdroid/gaming map each of them to what works here, and one marked menu
+# block points Install > Gaming at them (docs/fork/gaming.md). Nothing is downloaded or
+# installed by this hook: RetroArch arrives only when the user picks it from the menu.
+GD=${OMDROID_GAMING_DIR:-$(dirname "$D")/gaming}
+gaming_tools="omdroid-gaming omdroid-retroarch omdroid-install-gaming-retroarch omdroid-games-retro-install"
+gaming_apps=$(dirname "$BIN")/share/applications
+if [ -d "$GD/bin" ]; then
+    if [ "$gaming" != 0 ]; then
+        chmod 755 "$GD"/bin/* 2> /dev/null || setup_failed=1
+        for n in $gaming_tools; do
+            link_ours "$n" "$GD/bin/$n"
+        done
+        # `retroarch` by name, unless a packaged one exists.
+        [ -x "$USRBIN/retroarch" ] || link_ours retroarch "$GD/bin/omdroid-retroarch"
+        if mkdir -p "$gaming_apps" 2> /dev/null; then
+            for f in "$GD"/applications/*.desktop; do
+                [ -f "$f" ] && { ln -sfn "$f" "$gaming_apps/${f##*/}" || setup_failed=1; }
+            done
+        fi
+        # The menu block follows the menu switch too: OMDROID_COMPLETE_MENU=0 leaves the file alone.
+        if [ "$menu" != 0 ]; then
+            python3 "$GD/bin/omdroid-gaming-menu.py" apply 2>&1 | tee -a "$LOG" || setup_failed=1
+        else
+            python3 "$GD/bin/omdroid-gaming-menu.py" remove 2>&1 | tee -a "$LOG" || setup_failed=1
+        fi
+        say "gaming: tools linked, Install > Gaming shows the Omdroid variants"
+    else
+        for n in $gaming_tools retroarch; do
+            case "$(readlink "$BIN/$n" 2> /dev/null)" in "$GD"/bin/*) rm -f "$BIN/$n" || setup_failed=1 ;; esac
+        done
+        for f in "$GD"/applications/*.desktop; do
+            [ "$(readlink "$gaming_apps/${f##*/}" 2> /dev/null)" = "$f" ] && { rm -f "$gaming_apps/${f##*/}" || setup_failed=1; }
+        done
+        python3 "$GD/bin/omdroid-gaming-menu.py" remove 2>&1 | tee -a "$LOG" || setup_failed=1
+        say "gaming: Omarchy menu kept (switch off)"
+    fi
 fi
 
 exit "$setup_failed"

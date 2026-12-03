@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Steam Link (Android)
+Comment=Stream Steam from one of your PCs
+Exec=omdroid-gaming android-app steam-link
+Icon=applications-games
+Terminal=false
+Categories=Game;
+Keywords=steam;stream;remote;play;

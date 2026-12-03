@@ -42,6 +42,31 @@
          KeyInterceptor stays in place as the fallback. -->
     <uses-permission android:name="android.permission.CAPTURE_KEYBOARD" />
 
+    <!-- The Android apps the guest may ask us to open by key (settings/AndroidApps.kt, kept in
+         step with this list): package visibility for getLaunchIntentForPackage, and the browser
+         or store for the fallback link. -->
+    <queries>
+        <package android:name="com.nvidia.geforcenow" />
+        <package android:name="com.gamepass" />
+        <package android:name="com.gamepass.beta" />
+        <package android:name="com.microsoft.xboxone.smartglass" />
+        <package android:name="com.valvesoftware.steamlink" />
+        <package android:name="com.limelight" />
+        <package android:name="com.limelight.noir" />
+        <package android:name="com.retroarch.aarch64" />
+        <package android:name="com.retroarch" />
+        <package android:name="com.retroarch.ra32" />
+        <package android:name="com.winlator" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="market" />
+        </intent>
+    </queries>
+
     <application
         android:name=".PhoshdroidApp"
         android:requestLegacyExternalStorage="true"

@@ -192,6 +192,9 @@ def context(kind, script):
     files.update(directory.glob("*.py"))
     files.update(directory.glob("*.sh"))
     files.update(directory.joinpath("bin").glob("*"))
+    gaming = Path(env.get("OMDROID_GAMING_DIR", str(directory.parent / "gaming")))
+    files.update(gaming.joinpath("bin").glob("*"))
+    files.update(gaming.joinpath("applications").glob("*.desktop"))
     looknfeel = config / "hypr/looknfeel.lua"
     files.update(config / p for p in ("hypr/looknfeel.lua", "omarchy/extensions/omarchy-menu.jsonc", "brave-flags.conf"))
     flags_dir = Path(env.get("XDG_CONFIG_HOME") or str(config))
@@ -202,7 +205,12 @@ def context(kind, script):
     links.update(usrbin / name for name in browsers)
     links.update(binary / name for name in (*browsers, "omarchy-system-lock", "omarchy-system-logout",
                  "omarchy-system-reboot", "omarchy-system-shutdown", "systemctl", "omdroid-session",
-                 "xdg-terminal-exec", "omarchy-default-terminal", "omdroid-codex"))
+                 "xdg-terminal-exec", "omarchy-default-terminal", "omdroid-codex",
+                 "omdroid-gaming", "omdroid-retroarch", "omdroid-install-gaming-retroarch",
+                 "omdroid-games-retro-install", "retroarch"))
+    links.add(usrbin / "retroarch")
+    links.update(binary.parent / "share/applications" / path.name
+                 for path in gaming.joinpath("applications").glob("*.desktop"))
     links.add(omarchy_bin / "omarchy-default-terminal")
     links.add(Path(env.get("OMDROID_COMPLETE_REAL_XTE", "/usr/bin/xdg-terminal-exec")))
     commands = [env.get("OMDROID_COMPLETE_NVIM", "nvim"), env.get("OMDROID_COMPLETE_NANO", "nano"), "brave", "bash"]

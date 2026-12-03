@@ -504,7 +504,8 @@ file's own watch does the reloading.
 **Requests.** A tap runs `android-control.py`, which renames a unique request into
 `/tmp/omdroid-android/requests/<uuid>.request`. The host watches that directory (`FileObserver`,
 no polling) and accepts only `wifi`, `wifi-name`, `bluetooth`, `display`, `rotation`, `rotation-lock`,
-`rotation-auto`, `volume`, `airplane`, `battery` and `settings`: at most one per event,
+`rotation-auto`, `volume`, `airplane`, `battery`, `settings`, and `app-<key>` for the fixed
+keys of `AndroidApps` (below): at most one per event,
 never the same action twice inside 500 ms, and any
 other file in the directory is deleted unread. Requests are limited to 32 bytes, expire after 30
 s, are consumed once, are cleared at session start, and are opened without following a link. The
@@ -516,6 +517,15 @@ interface accepts no arbitrary intent, command, argument or URL. It also accepts
 reads back the actual platform step and publishes it; a refused write does not
 claim success. Volume/mute/device broadcasts trigger reads, with a Settings
 observer and the normal eight-second refresh as fallbacks.
+
+**Android apps by key.** `app-<key>` opens one of a fixed set of Android apps (`AndroidApps.kt`:
+`geforce-now`, `xbox`, `luna`, `boosteroid`, `steam-link`, `moonlight`, `retroarch`,
+`windows-games`). The guest never names a package, an intent or a URL: the host maps the key to
+the first installed package of its own list, else to the service's web page, else to the store
+page of the first package, and starts it like a settings page. At start the host writes the keys
+it serves, one per line, to `/tmp/omdroid-android/apps` and deletes the file when the bridge
+stops; a guest that does not find its key there (an older host) must not send the request and
+tells the user to open the app instead (`omdroid-gaming android-app`).
 
 **Audio output.** ProotService owns one native PulseAudio child, started through
 Android's linker with the bundled AAudio sink and a native protocol listener on
