@@ -6,13 +6,16 @@
 #   omdroid-messengers start    launch missing ones and park them (autostart.lua runs this)
 #   omdroid-messengers park     move already-open messenger windows into the hidden workspace
 #
-# Each entry: <window-class substring>|<web app URL>|<only-if path exists (optional)>
+# Each entry: <window-class substring>|<web app URL, or cmd:<command>>|<only-if path exists (optional)>
+# LINE runs as omchat-line (themed, keyboard-first) when installed, else LINE's own web app.
+# Add more, e.g. "chat.google.com|https://chat.google.com/|".
 set -u
 EXT=ophjlpahpchlmihnnnihgmmeilfjmjjc
-APPS=(
-  "chat.google.com|https://chat.google.com/|"
-  "$EXT|chrome-extension://$EXT/index.html|$HOME/.config/chromium/Default/Extensions/$EXT"
-)
+if [ -x "$HOME/.local/bin/omchat-line" ]; then
+  APPS=("omchat-line|cmd:$HOME/.local/bin/omchat-line --background|")
+else
+  APPS=("$EXT|chrome-extension://$EXT/index.html|$HOME/.config/chromium/Default/Extensions/$EXT")
+fi
 WS=special:messages
 
 addr_of() { # first window address whose class contains $1
@@ -43,7 +46,10 @@ case ${1:-start} in
       IFS='|' read -r key url need <<<"$e"
       [ -n "$need" ] && [ ! -e "$need" ] && continue
       if [ -z "$(addr_of "$key")" ]; then
-        omarchy-launch-webapp "$url" >/dev/null 2>&1 &
+        case $url in
+          cmd:*) setsid -f ${url#cmd:} >/dev/null 2>&1 </dev/null ;;
+          *) omarchy-launch-webapp "$url" >/dev/null 2>&1 & ;;
+        esac
         for _ in $(seq 1 60); do sleep 1; [ -n "$(addr_of "$key")" ] && break; done
       fi
       park "$key"
