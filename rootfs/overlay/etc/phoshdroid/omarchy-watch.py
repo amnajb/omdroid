@@ -49,7 +49,8 @@ state-changing calls and as the fallback when the socket does not answer. The
 query runs every tick until the marker is written and for 10 s after a size, mode
 or shell change, then once per OMDROID_WATCH_HEARTBEAT (default 2 s). The loop
 waits on the X11 display socket (root StructureNotify + RandR screen-change
-events) with a 250 ms fallback when idle and drops to 50 ms (`HOT_POLL`) after a
+events) with a 250 ms fallback until the desktop is ready, 1 s once it is
+(OMDROID_WATCH_IDLE_POLL), and drops to 50 ms (`HOT_POLL`) after a
 root-size change or while the monitor disagrees with the root.
 OMDROID_WATCH_LEGACY=1 restores the old hyprctl-every-tick behaviour;
 OMDROID_WATCH_XEVENTS=0 disables X11 event wakeup.
@@ -99,6 +100,9 @@ def _env_positive(name, default):
 
 
 HEARTBEAT = _env_positive("OMDROID_WATCH_HEARTBEAT", 2.0)  # steady-state query interval
+# Steady tick once the marker is written and nothing is settling. Each tick costs a few
+# proot-traced syscalls; at POLL (250 ms) this watcher was the busiest guest process at idle.
+IDLE_POLL = _env_positive("OMDROID_WATCH_IDLE_POLL", 1.0)
 HOT_S = 10.0         # query every tick this long after a size, mode or shell change
 LEGACY = os.environ.get("OMDROID_WATCH_LEGACY") == "1"  # old hyprctl-every-tick path
 XEVENTS = os.environ.get("OMDROID_WATCH_XEVENTS", "1") != "0"  # wake early on X root events
@@ -1218,7 +1222,12 @@ def main():
             log("layers fit %dx%d after relayout (background=%s bar=%s)" %
                 (key[0], key[1], surface(st["bg"]), surface(st["bar"])))
             relayout_pending = False
-        wait_for_tick(poll_interval(time.monotonic(), fast_until, hot_until, st))
+        delay = poll_interval(time.monotonic(), fast_until, hot_until, st)
+        if ready and delay == POLL:
+            # Settled desktop: an X root resize still wakes the select at once, so the
+            # steady tick only paces the shell-layer and scale checks (docs/fork/performance.md).
+            delay = IDLE_POLL
+        wait_for_tick(delay)
 
 
 if __name__ == "__main__":

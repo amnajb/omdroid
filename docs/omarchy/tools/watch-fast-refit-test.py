@@ -100,9 +100,11 @@ class Clock:
 
     def sleep(self, seconds):
         self.sleeps.append((self.t, seconds))
-        self.t = round(self.t + seconds, 6)
+        # The tick that just ran is done: what it wrote (the marker) exists now, not after
+        # the sleep, whose length grows once the desktop is ready (IDLE_POLL).
         if self.on_tick is not None:
             self.on_tick(self.t)
+        self.t = round(self.t + seconds, 6)
         if self.t >= self.end:
             raise Stop()
 
@@ -259,12 +261,12 @@ def check_root_change_schedule(watch_path):
     ok = (
         sim["marker"]
         and sim["marker_at"] is not None and sim["marker_at"] - start <= 0.3
-        and all(d == 0.25 for d in pre_sleeps)
+        and all(d in (0.25, getattr(sim["w"], "IDLE_POLL", 0.25)) for d in pre_sleeps)
         and first_delay is not None and first_delay <= 0.05
         and second_delay is not None and second_delay <= 0.05
         and len(sim["fits"]) == 1
         and len(sim["acts"]) == 0
-        and settled_sleeps and all(d == 0.25 for d in settled_sleeps)
+        and settled_sleeps and all(d in (0.25, getattr(sim["w"], "IDLE_POLL", 0.25)) for d in settled_sleeps)
         and pre_rate <= 0.55
         and late_rate <= 0.55
     )
@@ -378,7 +380,7 @@ def check_safety_invariants(watch_path):
     tail_sleeps = [d for t, d in sim_stuck["sleeps"] if t >= start + 22.0]
     ok_4d = (
         len(sim_stuck["fits"]) == 3
-        and tail_sleeps and all(d == 0.25 for d in tail_sleeps)
+        and tail_sleeps and all(d in (0.25, getattr(sim_stuck["w"], "IDLE_POLL", 0.25)) for d in tail_sleeps)
     )
 
     ok = ok_4a and ok_4b and ok_4c and ok_4d

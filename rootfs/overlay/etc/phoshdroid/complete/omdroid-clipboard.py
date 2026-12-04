@@ -40,6 +40,11 @@ MAX_BYTES = int(os.environ.get("OMDROID_CLIPBOARD_MAX", "1048576"))
 DISPLAY = os.environ.get("DISPLAY", ":0")
 X_WAIT = float(os.environ.get("OMDROID_CLIPBOARD_X_WAIT", "60"))
 WL_WAIT = float(os.environ.get("OMDROID_CLIPBOARD_WL_WAIT", "60"))
+# Longest sleep of the loop. Both directions wake it at once (X events on the display fd, a
+# guest copy through the watch's notify pipe), so this only paces the fallback checks (the
+# file stamp, a dead wl-paste). It was a fixed 50 ms tick: 20 wakeups a second, each a few
+# proot-traced syscalls, for a clipboard that changes a few times an hour.
+IDLE_S = float(os.environ.get("OMDROID_CLIPBOARD_IDLE", "2.0"))
 
 LOG = open(LOG_PATH, "w", buffering=1) if LOG_PATH else None
 
@@ -296,6 +301,7 @@ class Bridge:
     def pump_wl(self):
         if not self.wl:
             return
+        self.wl.drain()
         text = self.wl.take()
         if text is not None:
             self.to_x(text)
@@ -304,8 +310,11 @@ class Bridge:
     def run(self):
         fd = x11.XConnectionNumber(self.dpy)
         while True:
+            fds = [fd]
+            if self.wl is not None and self.wl.notify_r is not None:
+                fds.append(self.wl.notify_r)
             try:
-                r, _, _ = select.select([fd], [], [], 0.05)
+                r, _, _ = select.select(fds, [], [], 0 if x11.XPending(self.dpy) else IDLE_S)
             except InterruptedError:
                 continue
             while x11.XPending(self.dpy):
@@ -337,6 +346,15 @@ class WaylandWatch:
         self.last_retry = 0.0
         self.display = None
         self.stamp = None
+        # The watch's command writes one byte here after each rename, which wakes the loop's
+        # select at once; the file is still the data channel. Both ends stay open in this
+        # process, so the read end never sees EOF when a wl-paste dies.
+        try:
+            self.notify_r, self.notify_w = os.pipe()
+            os.set_blocking(self.notify_r, False)
+            os.set_blocking(self.notify_w, False)
+        except OSError:
+            self.notify_r = self.notify_w = None
         try:
             os.unlink(self.path)
         except OSError:
@@ -345,7 +363,18 @@ class WaylandWatch:
     def command(self):
         sink = ('cat > "%s.new" && mv -f "%s.new" "%s"'
                 % (self.path, self.path, self.path))
+        if self.notify_w is not None:
+            sink += " && { printf . >&%d; } 2>/dev/null; true" % self.notify_w
         return ["wl-paste", "--watch", "sh", "-c", sink]
+
+    def drain(self):
+        if self.notify_r is None:
+            return
+        try:
+            while os.read(self.notify_r, 512):
+                pass
+        except OSError:
+            pass
 
     def start(self, wait):
         """The session's clipboard lives on Hyprland's socket, which is not the
@@ -359,7 +388,9 @@ class WaylandWatch:
                 env["WAYLAND_DISPLAY"] = name
                 try:
                     proc = subprocess.Popen(self.command(), stdout=subprocess.DEVNULL,
-                                            stderr=subprocess.DEVNULL, env=env)
+                                            stderr=subprocess.DEVNULL, env=env,
+                                            pass_fds=(() if self.notify_w is None
+                                                      else (self.notify_w,)))
                 except FileNotFoundError:
                     say("wl-paste is not installed; guest-to-Android copies are off")
                     return False
