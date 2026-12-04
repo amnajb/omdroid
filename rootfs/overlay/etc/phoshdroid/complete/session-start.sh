@@ -17,6 +17,7 @@
 #                              xdg-terminal-exec --print-id and launch foot)
 #   OMDROID_COMPLETE_EDITOR=0  keep Omarchy default editor (nvim, which the image lacks)
 #   OMDROID_COMPLETE_BANNERS=0 keep Hyprland start-up warning banners
+#   OMDROID_COMPLETE_VFR=0     keep the image's continuous render loop (debug.vfr = false)
 #   OMDROID_COMPLETE_CLIPBOARD=0  no clipboard bridge between the guest Wayland
 #                              clipboard and the X display Android talks to
 #   OMDROID_COMPLETE_BROWSER=0 keep the image's brave launcher (which aborts here: the

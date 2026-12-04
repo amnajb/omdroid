@@ -69,10 +69,13 @@ check "second run changes nothing (idempotent)" "[ \"\$(cat $REC)\" = created ] 
 check "default: the xdg-terminal-exec shim is linked while no real one exists" "[ \"\$(readlink $BIN/xdg-terminal-exec)\" = $D/bin/xdg-terminal-exec ]"
 check "default: the default editor is nano (nvim missing), recorded" "[ \"\$(cat $HOME/.local/state/omarchy/defaults/editor)\" = nano ] && [ \"\$(cat $STATE_DIR/editor.ours)\" = created ]"
 check "default: the banner block is in looknfeel.lua, the user's lines untouched" "grep -q 'disable_hyprland_guiutils_check' $LOOK && grep -q 'gaps_in = 3' $LOOK && [ \$(grep -c 'omdroid complete >>>' $LOOK) = 1 ]"
+check "default: the perf block turns VFR on after the user's lines" "grep -q 'vfr = true' $LOOK && [ \$(grep -c 'omdroid perf >>>' $LOOK) = 1 ]"
 hook OMDROID_X=1
-check "second run: one banner block, one record" "[ \$(grep -c 'omdroid complete >>>' $LOOK) = 1 ]"
-hook OMDROID_COMPLETE_BANNERS=0
-check "BANNERS=0 removes the block and restores looknfeel.lua byte for byte" "cmp -s $LOOK $T/look.orig"
+check "second run: one banner block, one record" "[ \$(grep -c 'omdroid complete >>>' $LOOK) = 1 ] && [ \$(grep -c 'omdroid perf >>>' $LOOK) = 1 ]"
+hook OMDROID_COMPLETE_VFR=0
+check "VFR=0 removes only the perf block" "! grep -q 'omdroid perf' $LOOK && grep -q 'omdroid complete >>>' $LOOK"
+hook OMDROID_COMPLETE_BANNERS=0 OMDROID_COMPLETE_VFR=0
+check "BANNERS=0 VFR=0 remove the blocks and restore looknfeel.lua byte for byte" "cmp -s $LOOK $T/look.orig"
 hook OMDROID_COMPLETE_EDITOR=0
 hook OMDROID_COMPLETE_TERMINAL=0
 check "TERMINAL=0 removes the shim link" "[ ! -e $BIN/xdg-terminal-exec ]"

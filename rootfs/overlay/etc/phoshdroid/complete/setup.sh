@@ -17,6 +17,7 @@
 #                              xdg-terminal-exec --print-id and launch foot)
 #   OMDROID_COMPLETE_EDITOR=0  keep Omarchy default editor (nvim, which the image lacks)
 #   OMDROID_COMPLETE_BANNERS=0 keep Hyprland start-up warning banners
+#   OMDROID_COMPLETE_VFR=0     keep the image's continuous render loop (debug.vfr = false)
 #   OMDROID_COMPLETE_CLIPBOARD=0  no clipboard bridge between the guest Wayland
 #                              clipboard and the X display Android talks to
 #   OMDROID_COMPLETE_BROWSER=0 keep the image's brave launcher (which aborts here: the
@@ -53,12 +54,13 @@ terminal=${OMDROID_COMPLETE_TERMINAL:-1}
 terminal_query=${OMDROID_COMPLETE_TERMINAL_QUERY:-1}
 editor=${OMDROID_COMPLETE_EDITOR:-1}
 banners=${OMDROID_COMPLETE_BANNERS:-1}
+vfr=${OMDROID_COMPLETE_VFR:-1}
 brave=${OMDROID_COMPLETE_BRAVE:-1}
 clipboard=${OMDROID_COMPLETE_CLIPBOARD:-1}
 browser=${OMDROID_COMPLETE_BROWSER:-1}
 agents=${OMDROID_COMPLETE_AGENTS:-1}
 gaming=${OMDROID_COMPLETE_GAMING:-1}
-[ "$all" = 0 ] && { power=0; idle=guest; menu=0; terminal=0; terminal_query=0; editor=0; banners=0; clipboard=0; browser=0; agents=0; gaming=0; }
+[ "$all" = 0 ] && { power=0; idle=guest; menu=0; terminal=0; terminal_query=0; editor=0; banners=0; vfr=0; clipboard=0; browser=0; agents=0; gaming=0; }
 # --- power and session entries -------------------------------------------------
 # The omarchy-* names are links in /usr/local/bin to /usr/share/omarchy/bin (set at image
 # time), so a link here wins over them in PATH and over any keybinding that calls them.
@@ -197,6 +199,12 @@ if [ "$banners" != 0 ]; then
     python3 "$D/omdroid-hypr-block.py" apply 2>&1 | tee -a "$LOG" || setup_failed=1
 else
     python3 "$D/omdroid-hypr-block.py" remove 2>&1 | tee -a "$LOG" || setup_failed=1
+fi
+# Variable frame rate (docs/fork/performance.md): its own marked block in the same file.
+if [ "$vfr" != 0 ]; then
+    python3 "$D/omdroid-hypr-block.py" apply --block perf 2>&1 | tee -a "$LOG" || setup_failed=1
+else
+    python3 "$D/omdroid-hypr-block.py" remove --block perf 2>&1 | tee -a "$LOG" || setup_failed=1
 fi
 # --- browsers ------------------------------------------------------------------------
 # No member of the Chromium family can sandbox itself inside proot: the helper must be
