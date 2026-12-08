@@ -405,6 +405,20 @@ def surface(it):
     return f"{it.get('w')}x{it.get('h')}"
 
 
+def layer_inventory(st):
+    """Every mapped layer namespace with its size, sorted, for the log.
+
+    A readiness fault names only the layer it wants ("bar=none"), which cannot
+    say whether the shell drew nothing or drew something under a different
+    namespace. Listing what is actually mapped lets one session settle that
+    instead of repeating the same missing-bar line until the host times out.
+    """
+    items = st.get("surf") or {}
+    if not items:
+        return "none"
+    return ", ".join(f"{name} {surface(it)}" for name, it in sorted(items.items()))
+
+
 def fullscreen_here(st, clients):
     """A real fullscreen window (mode bit 2) on the monitor's active workspace.
 
@@ -980,9 +994,12 @@ def main():
          "on" if LEGACY else "off", HOT_POLL * 1000, "on" if XEVENTS else "off"))
     ready = False
     last_missing = None
+    last_inventory = None
     exhausted_logged = False
     last_key = None
     size_since = time.monotonic()
+    last_fault = None
+    fault_since = time.monotonic()
     attempts = 0
     fits = 0
     scale_fits = 0
@@ -1043,6 +1060,8 @@ def main():
             hypr_data = None
         st = evaluate(root, hypr_data)
         if st.get("missing"):
+            # Missing observations cannot establish a continuous layer fault.
+            last_fault = None
             if st["missing"] != last_missing:
                 log("waiting: " + st["missing"])
                 last_missing = st["missing"]
@@ -1110,6 +1129,27 @@ def main():
                 (key[0], key[1], st["scale"], st["logical"][0], st["logical"][1],
                  st["root"][0], st["root"][1], surface(st["bg"]), surface(st["bar"])))
         stable = time.monotonic() - size_since
+        # A mapped app swaps the mobile dock for its home strip. The monitor
+        # can have been stable for hours when one sample catches that swap.
+        # Grace belongs to the observed fault, not just the monitor size.
+        fault = (key, st["scale"], sig, mode, problem) if problem else None
+        if fault != last_fault:
+            last_fault = fault
+            fault_since = time.monotonic()
+        fault_age = time.monotonic() - fault_since
+        if ready and fault is not None:
+            # Confirm against fresh layer samples instead of repeatedly aging
+            # one cached heartbeat response into a restart decision.
+            hot_until = max(hot_until, time.monotonic() + 1.0)
+        # What is actually mapped, whenever that set changes and before the
+        # marker: the missing-bar line alone cannot distinguish "the shell drew
+        # no bar" from "the shell drew a bar under another namespace", and the
+        # host only sees the timeout either way.
+        if not ready:
+            inventory = layer_inventory(st)
+            if inventory != last_inventory:
+                last_inventory = inventory
+                log("layers present: " + inventory)
         # The bottom layer is part of "fully drawn" in the mobile UI: a desktop
         # without its dock is not a desktop the host should hand the screen to.
         mark_ok = st["mon_is_root"] and st["layers_ok"] and problem is None
@@ -1168,7 +1208,7 @@ def main():
                     "(no further actions; a new size or the user is the way back)" % key)
                 exhausted_logged = True
         elif problem is not None:
-            if stable >= LAYERS_GRACE:
+            if stable >= LAYERS_GRACE and fault_age >= LAYERS_GRACE:
                 if attempts < RETRY_CAP:
                     if ACT and not may_act():
                         # A rate-limited pass is not an attempt: wait for the

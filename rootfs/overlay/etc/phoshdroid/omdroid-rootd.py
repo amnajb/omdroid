@@ -537,26 +537,33 @@ def run_pty(conn, argv, cwd, env, pw, spec):
 
 
 def upgrade_command(argv):
-    """A package-manager system upgrade, which this guest must not run.
-
-    Its Hyprland, aquamarine and Mesa in /opt are custom builds pinned against
-    the image's libraries; one real `pacman -Syu` moved hyprgraphics to the
-    .so.6 soname, which then wanted a newer libjxl than the image has, and the
-    desktop could not start again. Return the argument that asked for the
-    upgrade, or None for any other command.
-    """
+    """Recognize a full upgrade so legacy unregistered graphics stay protected."""
     names = {os.path.basename(argv[0]), os.path.basename(argv[0]).split("-")[0]}
     if "pacman" not in names:
         return None
     for arg in argv[1:]:
         if not arg.startswith("-") or arg == "-":
             continue
+        if arg == "--sysupgrade":
+            return arg
         letters = arg.lstrip("-")
         if "S" in letters and "u" in letters:
             return arg
         if letters.startswith("u"):
             return arg
     return None
+
+
+def managed_graphics():
+    """Pacman can enforce the custom graphics ABI only after it owns the package."""
+    try:
+        return subprocess.run(
+            ["/usr/bin/pacman", "-Qq", "omdroid-graphics-runtime"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=10, check=False,
+        ).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def refuse_upgrade(conn, why):
@@ -595,7 +602,7 @@ def run(conn, req):
         allowed = isinstance(sent, dict) and sent.get("OMDROID_ALLOW_UPGRADE") == "1"
         if not allowed:
             why = upgrade_command(argv)
-            if why:
+            if why and not managed_graphics():
                 refuse_upgrade(conn, why)
                 return
     cwd = req.get("cwd") or pw.pw_dir
@@ -668,6 +675,10 @@ def main(argv):
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(args.socket)
     os.chmod(args.socket, 0o600)
+    # The socket this broker made. Leaving removes the path only while it is still
+    # this one: the next session's broker unlinks a stale path and binds its own
+    # there, and a slow-dying broker must not take that one away.
+    mine = os.stat(args.socket)
     server.listen(16)
     print(
         "root-broker ready pid=%d socket=%s log=%s"
@@ -676,8 +687,15 @@ def main(argv):
     )
 
     def stop(_signum, _frame):
-        # The session is going away (or the broker is being stopped): leave
-        # without touching whatever a running command is doing.
+        # The session is going away (or the broker is being stopped): remove our
+        # socket so no stale path outlives the broker, then leave without touching
+        # whatever a running command is doing.
+        try:
+            now = os.stat(args.socket)
+            if (now.st_dev, now.st_ino) == (mine.st_dev, mine.st_ino):
+                os.unlink(args.socket)
+        except OSError:
+            pass
         os._exit(0)
 
     signal.signal(signal.SIGTERM, stop)

@@ -1,0 +1,318 @@
+diff --git a/bin/omarchy-theme-color b/bin/omarchy-theme-color
+index c424eb3..6f7d51c 100755
+--- a/bin/omarchy-theme-color
++++ b/bin/omarchy-theme-color
+@@ -305,12 +305,11 @@ fi
+ resolve_theme_colors
+ 
+ if [[ $OUTPUT == "all" ]]; then
+-  sorted_keys=$(mktemp)
+-  printf '%s\n' "${!THEME_COLORS[@]}" | LC_ALL=C sort >"$sorted_keys"
++  # Theme switching waits on this, so the sorted keys come back on a pipe
++  # rather than through a temporary file that costs two more processes.
+   while IFS= read -r key; do
+     printf '%s\t%s\n' "$key" "${THEME_COLORS[$key]}"
+-  done <"$sorted_keys"
+-  rm "$sorted_keys"
++  done < <(printf '%s\n' "${!THEME_COLORS[@]}" | LC_ALL=C sort)
+   exit 0
+ fi
+ 
+diff --git a/bin/omarchy-theme-set b/bin/omarchy-theme-set
+index 8a0419e..8c36fdd 100755
+--- a/bin/omarchy-theme-set
++++ b/bin/omarchy-theme-set
+@@ -85,6 +85,18 @@ wait_for_theme_intro() {
+   done
+ }
+ 
++# Reloading Hyprland stalls a PRoot guest's compositor for about half a second,
++# and while the wallpaper and the terminals repaint it answers nothing for as
++# long again. The theme's own Hyprland file only sets the border colors, so the
++# guest applies those directly, before the shell starts its transition, and
++# leaves the full reload, which the rest of the config needs to read the new
++# theme, to the deferred work.
++apply_theme_window_colors() {
++  local reply
++  reply=$(hyprctl eval "dofile('$CURRENT_THEME_PATH/hyprland.lua')" 2>/dev/null)
++  [[ $reply == ok ]] || omarchy-restart-hyprctl
++}
++
+ is_video_path() {
+   [[ ${1,,} =~ \.(mp4|m4v|mov|webm|mkv|avi)$ ]]
+ }
+@@ -185,7 +197,8 @@ choose_theme_background() {
+   fi
+ 
+   state_file=$(theme_background_state_file "$THEME_NAME" 2>/dev/null || true)
+-  remembered_background=$(cat "$state_file" 2>/dev/null || true)
++  remembered_background=""
++  [[ -n $state_file && -r $state_file ]] && remembered_background=$(<"$state_file")
+   if [[ $theme_path != $CURRENT_THEME_PATH && ${remembered_background%/*} == $current_theme_backgrounds ]]; then
+     remembered_background="$theme_path/backgrounds/${remembered_background##*/}"
+   fi
+@@ -379,9 +392,15 @@ report_ignored_theme_files() {
+ 
+ # A folder of exactly the given name wins, so a hand-made "Walk Handmade Theme" or "Gruvbox" is reachable;
+ # otherwise the name omarchy-theme-list shows (Tokyo Night) is turned back into its folder (tokyo-night).
+-THEME_NAME=$(echo "$1" | sed -E 's/<[^>]+>//g')
++# Every process a PRoot guest starts costs tens of milliseconds, so the name is
++# worked out in the shell itself; the result is the same.
++THEME_NAME=$1
++while [[ $THEME_NAME =~ \<[^\>]+\> ]]; do
++  THEME_NAME=${THEME_NAME/"${BASH_REMATCH[0]}"/}
++done
+ if [[ ! -d $OMARCHY_THEMES_PATH/$THEME_NAME && ! -d $USER_THEMES_PATH/$THEME_NAME ]]; then
+-  THEME_NAME=$(echo "$THEME_NAME" | tr '[:upper:]' '[:lower:]' | tr ' ' '-')
++  THEME_NAME=${THEME_NAME,,}
++  THEME_NAME=${THEME_NAME// /-}
+ fi
+ THEME_HEADLESS=0
+ if [[ ${OMARCHY_THEME_HEADLESS:-} == "1" || ${OMARCHY_THEME_OFFLINE:-} == "1" ]]; then
+@@ -411,7 +430,8 @@ if [[ $THEME_HEADLESS != "1" && $OMARCHY_THEME_SKIP_BACKGROUND != "1" && ${OMARC
+   wait_for_theme_intro pending themeIntroBusy
+ fi
+ 
+-PREVIOUS_THEME_NAME=$(cat "$CURRENT_THEME_NAME_PATH" 2>/dev/null || true)
++PREVIOUS_THEME_NAME=""
++[[ -r $CURRENT_THEME_NAME_PATH ]] && PREVIOUS_THEME_NAME=$(<"$CURRENT_THEME_NAME_PATH")
+ remember_current_theme_background
+ 
+ # Setup clean next theme directory (for atomic theme config swapping)
+@@ -469,6 +489,8 @@ THEME_BACKGROUND_INTRO=""
+ THEME_BACKGROUND_COVER=false
+ INTRO_PREPARE_PID=""
+ THEME_INTRO_TOKEN=""
++THEME_WINDOW_COLORS_APPLIED=false
++THEME_FOOT_PID=""
+ if [[ $THEME_HEADLESS != "1" && $OMARCHY_THEME_SKIP_BACKGROUND != "1" ]]; then
+   # Resolve the staged choice while the old theme still exists. Video changes
+   # switch directly to the durable path in QML, so neither side needs a copy.
+@@ -560,6 +582,14 @@ if [[ $THEME_HEADLESS == "1" ]]; then
+ elif [[ $OMARCHY_THEME_SKIP_BACKGROUND == "1" ]]; then
+   shell_ipc shell applyTheme "$colors_payload" "$shell_payload" || true
+ else
++  if [[ ${OMARCHY_PROOT:-0} == 1 && $THEME_BACKGROUND_COVER != "true" && -f $CURRENT_THEME_PATH/hyprland.lua ]]; then
++    apply_theme_window_colors </dev/null >/dev/null 2>&1 9>&- &
++    THEME_WINDOW_COLORS_APPLIED=true
++    # The terminals fill most of the screen, and their retint takes as long
++    # as the shell takes to accept the transition, so the two overlap.
++    omarchy-theme-set-foot </dev/null 9>&- &
++    THEME_FOOT_PID=$!
++  fi
+   set_theme_background
+ fi
+ 
+@@ -604,9 +634,50 @@ other_theme_commands=(
+ 
+ # A PRoot guest has no keyboard backlight to tint, and each probe for one is a
+ # round of sysfs and USB lookups that can only fail.
++#
++# Every process started there is traced by one single-threaded PRoot, so the
++# retints do not really run side by side, and a pkill or pgrep costs a scan of
++# /proc that takes several times what it does natively. One pass over /proc in
++# this shell names what is running, and a reload for a program that is not
++# running is not started at all. Drawing the icon set is the longest job of the
++# visible batch and nothing on screen waits for it here, so it moves to the
++# batch that runs after the switch has returned.
+ if [[ ${OMARCHY_PROOT:-0} == 1 ]]; then
+-  other_theme_commands=("${other_theme_commands[@]/omarchy-theme-set-keyboard}")
+-  other_theme_commands=(${other_theme_commands[@]})
++  declare -A running_programs=()
++  for stat_file in /proc/[0-9]*/stat; do
++    { read -r stat_line <"$stat_file"; } 2>/dev/null || continue
++    stat_line=${stat_line#*\(}
++    running_programs[${stat_line%\)*}]=1
++  done
++
++  theme_command_has_target() {
++    case "$1" in
++      omarchy-restart-terminal)
++        [[ -n ${running_programs[kitty]:-} || -n ${running_programs[ghostty]:-} ]] && return 0
++        # Alacritty reloads when its config is touched, running or not.
++        [[ ! -f $HOME/.config/alacritty/alacritty.toml ]] || touch "$HOME/.config/alacritty/alacritty.toml"
++        return 1 ;;
++      omarchy-theme-set-foot) [[ -z $THEME_FOOT_PID && -n ${running_programs[foot]:-} ]] ;;
++      omarchy-restart-btop) [[ -n ${running_programs[btop]:-} ]] ;;
++      omarchy-restart-opencode) [[ -n ${running_programs[opencode]:-} ]] ;;
++      omarchy-restart-helix) [[ -n ${running_programs[helix]:-} ]] ;;
++      omarchy-theme-set-hunk) [[ -n ${running_programs[hunk]:-} ]] ;;
++      *) return 0 ;;
++    esac
++  }
++
++  proot_visible_theme_commands=()
++  for theme_command in "${visible_theme_commands[@]}"; do
++    [[ $theme_command == omarchy-theme-set-icons ]] && continue
++    theme_command_has_target "$theme_command" && proot_visible_theme_commands+=("$theme_command")
++  done
++  visible_theme_commands=("${proot_visible_theme_commands[@]}")
++
++  proot_other_theme_commands=(omarchy-theme-set-icons)
++  for theme_command in "${other_theme_commands[@]}"; do
++    [[ $theme_command == omarchy-theme-set-keyboard ]] || proot_other_theme_commands+=("$theme_command")
++  done
++  other_theme_commands=("${proot_other_theme_commands[@]}")
+ fi
+ 
+ theme_still_current() {
+@@ -667,10 +738,15 @@ apply_other_theme_commands() {
+ if [[ $THEME_HEADLESS != "1" ]]; then
+   # An intro reloads Hyprland after playback; ordinary theme changes reload it
+   # with the terminals.
+-  if [[ -z $THEME_INTRO_TOKEN ]]; then
++  if [[ -z $THEME_INTRO_TOKEN && $THEME_WINDOW_COLORS_APPLIED == "true" ]]; then
++    other_theme_commands=(omarchy-restart-hyprctl "${other_theme_commands[@]}")
++  elif [[ -z $THEME_INTRO_TOKEN ]]; then
+     visible_theme_commands+=(omarchy-restart-hyprctl)
+   fi
+   run_parallel "${visible_theme_commands[@]}"
++  if [[ -n $THEME_FOOT_PID ]]; then
++    wait "$THEME_FOOT_PID" || FAILED_THEME_COMMANDS+=(omarchy-theme-set-foot)
++  fi
+ 
+   # A switch from the theme picker, the menu or a script returns once what is
+   # on screen has changed and leaves the rest running behind it, with its
+diff --git a/bin/omarchy-theme-set-foot b/bin/omarchy-theme-set-foot
+index 4993a24..a20ddfd 100755
+--- a/bin/omarchy-theme-set-foot
++++ b/bin/omarchy-theme-set-foot
+@@ -12,7 +12,32 @@ foot_ini=$HOME/.local/state/omarchy/current/theme/foot.ini
+ # once; each terminal's PTY comes from foot's own /dev/ptmx fdinfo (which works
+ # even when a direct child launched with -e redirects stdout, like agy, and for
+ # foot --server with multiple windows), falling back to child fds if needed.
+-foot_pids=$(pgrep -x foot) || exit 0
++#
++# A kernel built without CONFIG_PROC_CHILDREN keeps no list of children, and
++# there every pgrep is a scan of /proc. Android's kernels are built that way
++# and PRoot makes each scan slow, so one pass over /proc in this shell finds
++# the terminals, their children and each child's terminal device together.
++declare -A foot_children=() child_tty=()
++if [[ -e /proc/$$/task/$$/children ]]; then
++  foot_pids=$(pgrep -x foot) || exit 0
++else
++  foot_pids=""
++  for stat_file in /proc/[0-9]*/stat; do
++    { read -r stat_line <"$stat_file"; } 2>/dev/null || continue
++    stat_pid=${stat_line%% *}
++    stat_comm=${stat_line#*\(}
++    stat_comm=${stat_comm%\)*}
++    # After the name: state, parent, process group, session, terminal device.
++    read -r _ stat_ppid _ _ stat_tty _ <<<"${stat_line##*\) }"
++    [[ $stat_comm == foot ]] && foot_pids+=" $stat_pid"
++    foot_children[$stat_ppid]+=" $stat_pid"
++    # Unix98 ptys are major 136; the minor's low byte sits under the major.
++    if (( ((stat_tty >> 8) & 0xfff) == 136 )); then
++      child_tty[$stat_pid]="/dev/pts/$(( (stat_tty & 0xff) | ((stat_tty >> 12) & 0xfff00) ))"
++    fi
++  done
++  [[ -n $foot_pids ]] || exit 0
++fi
+ 
+ foot_osc=$(omarchy-theme-osc "$colors_toml")
+ [[ -n $foot_osc ]] || exit 0
+@@ -20,7 +45,12 @@ foot_osc=$(omarchy-theme-osc "$colors_toml")
+ # foot takes a background alpha as an urxvt-style [percent] prefix, so a theme
+ # going see-through or back, as with Glassy windows, reaches running terminals.
+ # The last alpha in the theme's foot.ini wins, as it does when foot reads it.
+-alpha=$(sed -n 's/^[[:space:]]*alpha[[:space:]]*=[[:space:]]*\([0-9.]*\).*/\1/p' "$foot_ini" 2>/dev/null | tail -n 1)
++alpha=""
++if [[ -r $foot_ini ]]; then
++  while IFS= read -r foot_line || [[ -n $foot_line ]]; do
++    [[ $foot_line =~ ^[[:space:]]*alpha[[:space:]]*=[[:space:]]*([0-9.]*) ]] && alpha=${BASH_REMATCH[1]}
++  done <"$foot_ini"
++fi
+ background=$(omarchy-theme-color --file "$colors_toml" background 2>/dev/null)
+ if [[ -n $background ]]; then
+   percent=$(awk -v alpha="${alpha:-1}" 'BEGIN { printf "%d", alpha * 100 + 0.5 }')
+@@ -54,10 +84,13 @@ for foot_pid in $foot_pids; do
+   if [[ -e $children ]]; then
+     { child_pids=$(<"$children"); } 2>/dev/null || continue
+   else
+-    # A kernel built without CONFIG_PROC_CHILDREN keeps no such list.
+-    child_pids=$(pgrep -P "$foot_pid")
++    child_pids=${foot_children[$foot_pid]:-}
+   fi
+   for child_pid in $child_pids; do
++    if [[ -n ${child_tty[$child_pid]:-} ]]; then
++      write_tty "${child_tty[$child_pid]}"
++      continue
++    fi
+     for fd in 1 0 2; do
+       tty=$(readlink "/proc/$child_pid/fd/$fd" 2>/dev/null)
+       if [[ $tty == /dev/pts/* ]]; then
+diff --git a/bin/omarchy-theme-set-templates b/bin/omarchy-theme-set-templates
+index d1df27e..389af04 100755
+--- a/bin/omarchy-theme-set-templates
++++ b/bin/omarchy-theme-set-templates
+@@ -26,6 +26,12 @@ fi
+ 
+ declare -A THEME_COLORS
+ 
++# Every scratch file lives in one directory made on first use and removed on
++# the way out, which is two processes where a mktemp and an rm per file were
++# eight.
++scratch=""
++trap '[[ -z $scratch ]] || rm -rf "$scratch"' EXIT
++
+ MIX_TOKEN_PATTERN='\{\{[[:space:]]*mix(_strip|_rgb)?[[:space:]]+[A-Za-z0-9_]+[[:space:]]+[A-Za-z0-9_]+[[:space:]]+[0-9]+([.][0-9]+)?%?[[:space:]]*\}\}'
+ GRADIENT_TOKEN_PATTERN='\{\{[[:space:]]*(hypr_gradient|gradient_start|shell_gradient)[[:space:]]+[^}]+[[:space:]]*\}\}'
+ 
+@@ -271,13 +277,14 @@ apply_shell_section_override() {
+   [[ -f $NEXT_THEME_DIR/shell.toml ]] || return
+   [[ -f $override ]] || return
+ 
+-  section=$(basename "$override")
++  section=${override##*/}
+   section="${section#shell.}"
+   section="${section%.toml}"
+   [[ $section =~ ^[A-Za-z0-9_-]+$ ]] || return
+ 
+-  tmp=$(mktemp)
+-  body=$(mktemp)
++  [[ -n $scratch ]] || scratch=$(mktemp -d)
++  tmp="$scratch/shell.toml"
++  body="$scratch/section"
+ 
+   strip_shell_section_header "$section" "$override" >"$body"
+ 
+@@ -312,7 +319,6 @@ apply_shell_section_override() {
+   ' "$NEXT_THEME_DIR/shell.toml" >"$tmp"
+ 
+   mv "$tmp" "$NEXT_THEME_DIR/shell.toml"
+-  rm "$body"
+ }
+ 
+ apply_shell_section_overrides() {
+@@ -320,7 +326,7 @@ apply_shell_section_overrides() {
+ 
+   shopt -s nullglob
+   for override in "$NEXT_THEME_DIR"/shell.*.toml; do
+-    [[ $(basename "$override") != "shell.toml" ]] || continue
++    [[ ${override##*/} != "shell.toml" ]] || continue
+     apply_shell_section_override "$override"
+   done
+ }
+@@ -439,8 +445,11 @@ render_templates() {
+ 
+ # Only generate dynamic templates for themes with a colors.toml definition
+ if [[ -f $COLORS_FILE ]]; then
+-  value_table=$(mktemp)
+-  mix_table=$(mktemp)
++  [[ -n $scratch ]] || scratch=$(mktemp -d)
++  value_table="$scratch/values"
++  mix_table="$scratch/mixes"
++  : >"$value_table"
++  : >"$mix_table"
+   declare -A rendered=()
+ 
+   shopt -s nullglob
+@@ -480,8 +489,6 @@ if [[ -f $COLORS_FILE ]]; then
+ 
+   add_function_values
+   render_templates
+-
+-  rm "$value_table" "$mix_table"
+ fi
+ 
+ if [[ $ICONS_ONLY != "true" ]]; then

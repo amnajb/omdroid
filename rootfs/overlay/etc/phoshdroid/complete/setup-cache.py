@@ -205,9 +205,10 @@ def context(kind, script):
     links.update(usrbin / name for name in browsers)
     links.update(binary / name for name in (*browsers, "omarchy-system-lock", "omarchy-system-logout",
                  "omarchy-system-reboot", "omarchy-system-shutdown", "systemctl", "omdroid-session",
-                 "xdg-terminal-exec", "omarchy-default-terminal", "omdroid-codex",
+                 "xdg-terminal-exec", "omarchy-default-terminal", "omdroid-codex", "omarchy-pkg-add-curated",
                  "omdroid-gaming", "omdroid-retroarch", "omdroid-install-gaming-retroarch",
                  "omdroid-games-retro-install", "retroarch"))
+    links.add(omarchy_bin / "omarchy-pkg-add-curated")
     links.add(usrbin / "retroarch")
     links.update(binary.parent / "share/applications" / path.name
                  for path in gaming.joinpath("applications").glob("*.desktop"))
