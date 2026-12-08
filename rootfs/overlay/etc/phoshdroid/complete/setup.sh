@@ -138,8 +138,9 @@ else
     [ "$(readlink "$BIN/xdg-terminal-exec" 2> /dev/null)" = "$D/bin/xdg-terminal-exec" ] && { rm -f "$BIN/xdg-terminal-exec" || setup_failed=1; }
 fi
 
-# omasnap: Omarchy 4.6 takes every screenshot through it and no ARM repository carries it.
-# The stand-in (grim and slurp) is linked only while no real one is installed.
+# omasnap: Omarchy 4.6 takes every screenshot through it. Images before 0.0.37 had no ARM
+# build; the 4.6.0 final guest lock ships pkgs.omarchy.org's aarch64 omasnap, and then the
+# stand-in (grim and slurp) link is removed. It is linked only while no real one is installed.
 if [ ! -x "${OMDROID_COMPLETE_REAL_OMASNAP:-/usr/bin/omasnap}" ]; then
     link_ours omasnap "$D/bin/omasnap"
     say "capture: omasnap stand-in takes screenshots with grim and slurp"

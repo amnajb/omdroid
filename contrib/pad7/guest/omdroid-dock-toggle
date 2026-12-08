@@ -2,10 +2,17 @@
 # omdroid-dock-toggle — Super+D: turn Omarchy's dock off, or back on in the mode it had.
 #   omdroid-dock-toggle          toggle off <-> last mode (default: hidden = autohide at the edge)
 #   omdroid-dock-toggle cycle    off -> hidden -> first-app -> always -> off
+# Since 4.6.0 final the dock shows on tiling and scrolling workspaces too, not only floating ones.
 set -uo pipefail
 state=${XDG_STATE_HOME:-$HOME/.local/state}/omdroid/dock-last-mode
 mkdir -p "${state%/*}"
-cur=$(omarchy-dock visibility 2>/dev/null || echo first-app)
+# `omarchy-dock visibility` and the dock on tiling workspaces arrived with Omarchy 4.6.0 final
+# (Omdroid 0.0.37 image); 4.6.0-rc1 only had `omarchy-dock autohide` and a floating-only dock.
+if ! cur=$(omarchy-dock visibility 2>/dev/null); then
+  notify-send -a Dock -t 3000 "Dock toggle needs Omarchy 4.6.0 final" \
+    "This image's omarchy-dock has no visibility setting" 2>/dev/null || true
+  exit 1
+fi
 
 if [[ ${1:-} == cycle ]]; then
   case $cur in off) next=hidden ;; hidden) next=first-app ;; first-app) next=always ;; *) next=off ;; esac
