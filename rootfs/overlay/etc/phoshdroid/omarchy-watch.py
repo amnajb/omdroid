@@ -107,6 +107,8 @@ HOT_S = 10.0         # query every tick this long after a size, mode or shell ch
 LEGACY = os.environ.get("OMDROID_WATCH_LEGACY") == "1"  # old hyprctl-every-tick path
 XEVENTS = os.environ.get("OMDROID_WATCH_XEVENTS", "1") != "0"  # wake early on X root events
 RELAYOUT = os.environ.get("OMDROID_WATCH_RELAYOUT", "1") != "0"  # soft relayout on stale layers
+LIVE_UI_SWITCH = os.environ.get("OMDROID_LIVE_UI_SWITCH", "1") != "0"  # keep quickshell alive on mode switch
+LIVE_SWITCH_SETTLE_S = _env_positive("OMDROID_LIVE_SWITCH_SETTLE", 3.5)
 RELAYOUT_CAP = 2     # at most two soft nudges ("0x0" and "auto") per monitor size
 RELAYOUT_RETRY_S = 0.25  # wait between soft relayout attempts
 LAST_POS = ["auto"]  # last hl.monitor position applied; alternating forces a soft mismatch
@@ -747,6 +749,49 @@ def relayout_layers(st, sig=None):
 PENDING_RESTART = []
 
 
+def shell_ipc(*args, timeout=8.0):
+    """Send an IPC call to the running Omarchy shell without restarting it.
+
+    Clears WAYLAND_DISPLAY when it points at cage's socket (wayland-omarchy) so
+    omarchy-shell discovers Hyprland's wayland-[0-9]* socket automatically.
+    """
+    exe = os.path.join(OMARCHY, "bin", "omarchy-shell")
+    if not os.path.exists(exe):
+        return False, "omarchy-shell missing"
+    env = dict(os.environ)
+    env.setdefault("OMARCHY_PATH", OMARCHY)
+    if env.get("WAYLAND_DISPLAY") == "wayland-omarchy":
+        env.pop("WAYLAND_DISPLAY", None)
+    try:
+        r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout, env=env)
+        if r.returncode == 0:
+            return True, f"omarchy-shell {' '.join(args)} rc=0"
+        detail = (r.stderr or r.stdout or "").strip().splitlines()
+        msg = detail[-1] if detail else f"rc={r.returncode}"
+        return False, f"omarchy-shell {' '.join(args)} failed ({msg})"
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"omarchy-shell {' '.join(args)} failed: {e}"
+
+
+def live_switch_shell(mode, st=None):
+    """Switch desktop <-> mobile layers in place without restarting Quickshell.
+
+    Returns (ok, summary). On failure the caller falls back to omarchy-restart-shell.
+    """
+    ok_scan, msg_scan = shell_ipc("shell", "rescanPlugins")
+    if not ok_scan:
+        return False, "live switch skipped: " + msg_scan
+    ok_cfg, msg_cfg = shell_ipc("shell", "reloadConfig")
+    if not ok_cfg:
+        return False, "live switch skipped: " + msg_cfg
+    if RELAYOUT and st and not st.get("missing"):
+        relayout_layers(st)
+    took = settle(timeout=LIVE_SWITCH_SETTLE_S, mode=mode, check_desktop_clean=(mode == "desktop"))
+    if took is None:
+        return False, "live switch did not settle in %.1f s (%s; %s)" % (LIVE_SWITCH_SETTLE_S, msg_scan, msg_cfg)
+    return True, "live switch settled in %.1f s (quickshell kept alive)" % took
+
+
 def switch_ui(mode, st=None):
     """Apply a UI mode in place (contract section 8). Returns one summary line.
 
@@ -754,9 +799,9 @@ def switch_ui(mode, st=None):
     runs only when the mode already changed. Then, in this order: omdroid-ui.sh
     (idempotent and key-level, so a second run rewrites nothing), the plugin
     index the shell reads instead of scanning, the monitor put back on the X root
-    when a config reload moved it (omdroid-ui.sh edits looknfeel.lua and Hyprland
-    reloads on its own), a restart of the shell alone (omarchy-restart-shell,
-    about 2.4 s; queued when the rate limit is reached, never dropped), and a
+    when a config reload moved it, an in-place shell reload (rescanPlugins +
+    reloadConfig, keeping Quickshell alive; falls back to omarchy-restart-shell
+    only if live switch fails to settle or OMDROID_LIVE_UI_SWITCH=0), and a
     config-only Hyprland reload for the looknfeel.lua block.
 
     Called directly by the dry run, where there is no Hyprland: the first two
@@ -775,13 +820,20 @@ def switch_ui(mode, st=None):
     if not ACT:
         parts.append("shell restart off (OMARCHY_WATCH_ACT=0)")
         return "; ".join(parts)
+    if LIVE_UI_SWITCH:
+        ok_live, live_msg = live_switch_shell(mode, st)
+        parts.append(live_msg)
+        if ok_live:
+            PENDING_RESTART[:] = []
+            parts.append(reload_config(signature()))
+            return "; ".join(parts)
     if not may_act():
         PENDING_RESTART[:] = [mode]
         parts.append("shell restart rate limited (6 per 60 s, 2 s apart), queued")
         return "; ".join(parts)
     PENDING_RESTART[:] = []
     parts.append(act())
-    took = settle()
+    took = settle(mode=mode)
     if took is None:
         verdict, facts = shell_after_failure()
         if verdict == "failed":
@@ -838,13 +890,15 @@ def may_act():
     return True
 
 
-def settle(timeout=8.0, mode=None):
-    """Wait for the restarted shell to draw its layers again.
+def settle(timeout=8.0, mode=None, check_desktop_clean=False):
+    """Wait for the shell to draw its layers again.
 
     Returns the seconds it took, or None if they are still missing: judging a
     half-built shell would fire another restart at it. The mobile UI's bottom
-    layer counts as one of them, so a restart that brings the bar and the
-    wallpaper back while the dock stays gone is not mistaken for a fix.
+    layer counts as one of them, so a switch/restart that brings the bar and
+    wallpaper back while the dock stays gone is not mistaken for a fix. When
+    `check_desktop_clean` is True (live mobile -> desktop switch), also wait
+    until the mobile bottom layers have been unloaded.
     """
     if mode is None:
         mode = ui_mode()
@@ -853,8 +907,13 @@ def settle(timeout=8.0, mode=None):
         st = evaluate()
         # "unknown" (needs the client list) never blocks: this wait polls every
         # 0.25 s and must not fork a client query per tick.
+        desktop_clean = (
+            not check_desktop_clean
+            or not any(ns in st.get("surf", {}) for ns in BOTTOM_NAMES)
+        )
         if (not st.get("missing") and st.get("layers_ok")
-                and bottom_state(st, mode)[0] != "missing"):
+                and bottom_state(st, mode)[0] != "missing"
+                and desktop_clean):
             return time.monotonic() - t0
         time.sleep(0.25)
     return None

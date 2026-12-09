@@ -84,3 +84,11 @@ carries the landed icon-scan change. Package-provider and custom-launcher preser
 The final 4.6.0 port preserves upstream command discovery in `/usr/bin` and
 uses the current effective bar configuration when deciding which widgets to
 load. Custom bars retain access to the full widget catalogue.
+
+Patch `0012-defer-optional-services.patch` defers non-visual / non-critical-for-first-frame
+services (`omarchy.local-models`, `omarchy.remote-session`, `omarchy.nightlight`,
+`omarchy.polkit`, `omarchy.lock`, `omarchy.idle`, `omarchy.battery`, `omarchy.media`)
+under `OMARCHY_PROOT=1` until `Commons.Startup.ready` flips true (with a 10 s safety
+fallback timer and `OMDROID_DEFER_SERVICES=0` opt-out), so background, bar, dock and
+notifications draw the first frame without waiting on synchronous QML compilation of
+optional services. Explicit on-demand `ensureService(id)` calls still load immediately.

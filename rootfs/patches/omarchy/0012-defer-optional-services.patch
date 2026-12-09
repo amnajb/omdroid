@@ -1,0 +1,69 @@
+diff --git a/shell/shell.qml b/shell/shell.qml
+--- a/shell/shell.qml
++++ b/shell/shell.qml
+@@ -1063,9 +1063,57 @@
+     return authenticationService ? null : (_services[key] || null)
+   }
+ 
++  // Under PRoot, defer non-visual / non-critical-for-first-frame services until
++  // after Commons.Startup.ready (the startup cover finishes) so background, bar,
++  // dock and notifications draw the first usable frame without waiting for
++  // synchronous QML compilation of optional services. Set OMDROID_DEFER_SERVICES=0
++  // to restore eager loading; explicit ensureService(id) calls still load on demand.
++  readonly property var _prootDeferredServices: ({
++    "omarchy.local-models": true,
++    "omarchy.remote-session": true,
++    "omarchy.nightlight": true,
++    "omarchy.polkit": true,
++    "omarchy.lock": true,
++    "omarchy.idle": true,
++    "omarchy.battery": true,
++    "omarchy.media": true
++  })
++  property bool _deferredServicesReleased: Quickshell.env("OMARCHY_PROOT") !== "1"
++    || Quickshell.env("OMDROID_DEFER_SERVICES") === "0"
++
++  Connections {
++    target: Commons.Startup
++    function onReadyChanged() {
++      if (Commons.Startup.ready && !shell._deferredServicesReleased)
++        deferredServicesTimer.restart()
++    }
++  }
++
++  Timer {
++    id: deferredServicesTimer
++    interval: 150
++    onTriggered: {
++      if (shell._deferredServicesReleased) return
++      shell._deferredServicesReleased = true
++      if (!shell.pluginReloading) shell._syncServices()
++    }
++  }
++
++  Timer {
++    id: deferredServicesFallbackTimer
++    interval: 10000
++    running: !shell._deferredServicesReleased
++    onTriggered: {
++      if (shell._deferredServicesReleased) return
++      shell._deferredServicesReleased = true
++      if (!shell.pluginReloading) shell._syncServices()
++    }
++  }
++
+   function _syncServices() {
+     if (!pluginRegistry || !pluginRegistry.installedPlugins) return
+     var plugins = pluginRegistry.installedPlugins
++    var deferOptional = !shell._deferredServicesReleased && !Commons.Startup.ready
+     for (var id in plugins) {
+       var m = plugins[id]
+       if (!m) continue
+@@ -1100,6 +1148,7 @@
+         // back to the ordinary service map only after the isolated copy dies.
+         AuthServiceStore.destroy(id)
+       }
++      if (deferOptional && shell._prootDeferredServices[id]) continue
+       ensureService(id)
+     }
+     // Drop services for plugins that have been disabled or removed, or that
