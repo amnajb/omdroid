@@ -49,3 +49,9 @@ The gaming port lives in the overlay (`rootfs/overlay/etc/phoshdroid/gaming/`, d
 `bin/` and `applications/` into the guest and install them in `~/.local/bin` and
 `~/.local/share/applications`, then run `omdroid-gaming-menu.py apply` and
 `omdroid-install-gaming-retroarch`. No pacman packages are involved.
+
+## herdr/
+- `omdroid-herdr-setup` — installs the official static `linux-aarch64` `herdr` binary, symlinks
+  `~/.config/herdr/sessions -> /tmp/h` (required so Unix domain sockets stay under Linux's 108-byte
+  `sun_path` limit under proot), and seeds Pad-7-friendly defaults (`manage_ssh_config = false` for
+  `herdr --remote`, `kitty_graphics = false`, `sound.enabled = false`). See `herdr/README.md`.

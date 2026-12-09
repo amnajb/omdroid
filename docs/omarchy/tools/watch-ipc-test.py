@@ -196,6 +196,10 @@ class Clock:
         return "sim"
 
     def sleep(self, seconds):
+        # Observe side effects (like the ready marker) at the time they occurred,
+        # before advancing the simulated clock by the next idle sleep interval.
+        if self.on_tick is not None:
+            self.on_tick(self.t)
         self.ticks += 1
         self.t = round(self.t + seconds, 4)
         if self.on_tick is not None:

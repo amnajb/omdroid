@@ -141,11 +141,18 @@ fi
 # omasnap: Omarchy 4.6 takes every screenshot through it. Images before 0.0.37 had no ARM
 # build; the 4.6.0 final guest lock ships pkgs.omarchy.org's aarch64 omasnap, and then the
 # stand-in (grim and slurp) link is removed. It is linked only while no real one is installed.
-if [ ! -x "${OMDROID_COMPLETE_REAL_OMASNAP:-/usr/bin/omasnap}" ]; then
+if [ "$all" != 0 ] && [ ! -x "${OMDROID_COMPLETE_REAL_OMASNAP:-/usr/bin/omasnap}" ]; then
     link_ours omasnap "$D/bin/omasnap"
     say "capture: omasnap stand-in takes screenshots with grim and slurp"
 else
     [ "$(readlink "$BIN/omasnap" 2> /dev/null)" = "$D/bin/omasnap" ] && { rm -f "$BIN/omasnap" || setup_failed=1; }
+fi
+
+# omdroid-theme-backgrounds: on-demand fetcher for Omarchy's built-in theme stills.
+if [ "$all" != 0 ] && [ -f "$D/bin/omdroid-theme-backgrounds" ]; then
+    link_ours omdroid-theme-backgrounds "$D/bin/omdroid-theme-backgrounds"
+else
+    [ "$(readlink "$BIN/omdroid-theme-backgrounds" 2> /dev/null)" = "$D/bin/omdroid-theme-backgrounds" ] && { rm -f "$BIN/omdroid-theme-backgrounds" || setup_failed=1; }
 fi
 
 # omarchy-default-terminal: the palette's GUARD_READERS runs it bare and expects the

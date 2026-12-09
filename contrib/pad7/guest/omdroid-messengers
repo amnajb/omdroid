@@ -22,8 +22,12 @@ addr_of() { # first window address whose class contains $1
   hyprctl clients -j 2>/dev/null | python3 -c '
 import json,sys
 k=sys.argv[1]
-for c in json.load(sys.stdin):
-    if k in c["class"]:
+try:
+    clients=json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+for c in clients:
+    if k in c.get("class",""):
         print(c["address"]); break' "$1"
 }
 
@@ -32,8 +36,12 @@ park() { # every window of that app not already parked (an extension can open mo
   for a in $(hyprctl clients -j 2>/dev/null | python3 -c '
 import json,sys
 k,ws=sys.argv[1],sys.argv[2]
-for c in json.load(sys.stdin):
-    if k in c["class"] and c["workspace"]["name"]!=ws:
+try:
+    clients=json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+for c in clients:
+    if k in c.get("class","") and c.get("workspace",{}).get("name")!=ws:
         print(c["address"])' "$1" "$WS"); do
     hyprctl dispatch "hl.dsp.window.move({ workspace = \"$WS\", follow = false, window = \"address:$a\" })" >/dev/null
   done

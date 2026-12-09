@@ -179,12 +179,13 @@ val syncGuestOverlay =
             include("packages/**")
             // R11 per-feature trees, each with an optional session-start.sh hook that
             // start.sh runs (mem: memory and software GPU, share: Android storage,
-            // complete: Omarchy features under Android, audio: native output controls),
+            // complete: Omarchy features under Android, audio: native output controls,
+            // gaming: RetroArch and Android game-streaming handoff),
             // plus ai (headless TensorFold entry: omdroid-ai.sh, qwen-demo-server.py,
             // models.json, bin/vulkan_tf, bin/llama-server, bin/licenses/ + bin/README.md),
             // synced recursively into /etc/phoshdroid/ai/ on cold start. GuestOverlay marks
             // ai/bin/vulkan_tf and ai/bin/llama-server 0755.
-            include("mem/**", "share/**", "complete/**", "audio/**", "ai/**")
+            include("mem/**", "share/**", "complete/**", "audio/**", "gaming/**", "ai/**")
         }
         into(guestOverlayAssetDir.map { it.dir("etc/phoshdroid") })
         inputs.file(rootProject.file("rootfs/package-desktop.py"))

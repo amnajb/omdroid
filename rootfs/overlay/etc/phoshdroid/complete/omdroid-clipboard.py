@@ -160,6 +160,7 @@ class Bridge:
         self.a_utf8 = atom(dpy, "UTF8_STRING")
         self.a_string = atom(dpy, "STRING")
         self.a_text = atom(dpy, "TEXT")
+        self.a_text_plain = atom(dpy, "text/plain;charset=utf-8")
         self.a_prop = atom(dpy, "OMDROID_CLIPBOARD")
         self.window = x11.XCreateSimpleWindow(dpy, self.root, -10, -10, 1, 1, 0, 0, 0)
         self.last_text = None        # the text we believe both sides hold
@@ -280,13 +281,11 @@ class Bridge:
         reply.property = ev.property
         text = self.last_set_on_x.encode("utf-8")[:MAX_BYTES]
         if ev.target == self.a_targets:
-            targets = (Atom * 4)(self.a_utf8, self.a_string, self.a_text,
-                                 atom(self.dpy, "text/plain;charset=utf-8"))
+            targets = (Atom * 4)(self.a_utf8, self.a_string, self.a_text, self.a_text_plain)
             x11.XChangeProperty(self.dpy, ev.requestor, ev.property, ctypes.c_ulong(4),
                                 32, 0, ctypes.cast(targets, ctypes.c_char_p), 4)
             debug("x: answered TARGETS for %#x" % ev.requestor)
-        elif ev.target in (self.a_utf8, self.a_string, self.a_text,
-                           atom(self.dpy, "text/plain;charset=utf-8")):
+        elif ev.target in (self.a_utf8, self.a_string, self.a_text, self.a_text_plain):
             x11.XChangeProperty(self.dpy, ev.requestor, ev.property, self.a_utf8, 8, 0,
                                 ctypes.cast(ctypes.c_char_p(text), ctypes.c_char_p),
                                 len(text))
@@ -415,16 +414,17 @@ class WaylandWatch:
     @staticmethod
     def candidates():
         seen = []
-        name = os.environ.get("WAYLAND_DISPLAY")
-        if name:
-            seen.append(name)
         runtime = os.environ.get("XDG_RUNTIME_DIR")
         if runtime and os.path.isdir(runtime):
-            # Hyprland starts after cage, so it owns the later socket number.
+            # Hyprland starts after cage, so it owns the later socket number; try those
+            # before WAYLAND_DISPLAY (which start.sh sets to cage's wayland-omarchy).
             for entry in sorted(os.listdir(runtime), reverse=True):
                 if entry.startswith("wayland-") and not entry.endswith(".lock"):
                     if entry not in seen:
                         seen.append(entry)
+        name = os.environ.get("WAYLAND_DISPLAY")
+        if name and name not in seen:
+            seen.append(name)
         return seen
 
     def check(self):

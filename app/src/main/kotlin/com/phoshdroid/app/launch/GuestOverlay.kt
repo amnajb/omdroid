@@ -256,7 +256,13 @@ object GuestOverlay {
             path.substringAfterLast('/') == "start.sh" ||
             path == "etc/phoshdroid/ai/bin/vulkan_tf" ||
             path == "etc/phoshdroid/bin/omdroid-ime-type" ||
-            path == "etc/phoshdroid/ai/bin/llama-server"
+            path == "etc/phoshdroid/ai/bin/llama-server" ||
+            path == "etc/phoshdroid/audio/omdroid-cliamp" ||
+            isDirectChildOf(path, "etc/phoshdroid/complete/bin/") ||
+            isDirectChildOf(path, "etc/phoshdroid/gaming/bin/")
+
+    private fun isDirectChildOf(path: String, prefix: String): Boolean =
+        path.startsWith(prefix) && '/' !in path.substring(prefix.length)
 
     // The guest reads these as uid 1000 through proot, so group and other must
     // be able to read them; this branch only runs where the POSIX view is

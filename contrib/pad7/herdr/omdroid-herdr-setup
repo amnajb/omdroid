@@ -1,0 +1,108 @@
+#!/bin/bash
+# omdroid-herdr-setup — install and configure Herdr inside Omdroid (proot on Android ARM64).
+#
+# Why a helper instead of bare `herdr`:
+#   1. Proot translates guest paths to ~89-byte Android host paths
+#      (/data/user/0/com.phoshdroid.app/files/usr/var/lib/proot-distro/installed-rootfs/omarchy).
+#      Herdr's default sockets (~/.config/herdr/sessions/<name>/herdr-client.sock) exceed
+#      Linux's 108-byte sockaddr_un.sun_path limit and fail bind()/connect().
+#      Symlinking ~/.config/herdr/sessions -> /tmp/h uses proot's short /tmp bind mount
+#      (~73 bytes on the host) without moving XDG_CONFIG_HOME for child agents.
+#   2. Under proot, OpenSSH ControlMaster fails (proot cannot pass the master's unix socket).
+#      Setting `[remote] manage_ssh_config = false` prevents `herdr --remote` from trying
+#      to create a private ControlMaster socket.
+#   3. Foot uses Sixel (not Kitty graphics), and enabling Herdr's audio notifications wakes
+#      host PulseAudio unnecessarily, so both are disabled by default in a new config.toml.
+#
+# Usage:
+#   omdroid-herdr-setup             install/update binary (if missing), symlink sessions, seed config
+#   omdroid-herdr-setup --config    only ensure the sessions symlink and config.toml (no download)
+set -euo pipefail
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/herdr"
+SESSIONS_LINK="$CONFIG_DIR/sessions"
+SESSIONS_TARGET="${OMDROID_HERDR_SESSIONS_DIR:-/tmp/h}"
+CONFIG_FILE="$CONFIG_DIR/config.toml"
+HERDR_BIN="${HOME}/.local/bin/herdr"
+
+say() { printf 'omdroid-herdr: %s\n' "$*"; }
+
+install_herdr() {
+  if command -v herdr >/dev/null 2>&1 || [ -x "$HERDR_BIN" ]; then
+    say "herdr already installed ($(command -v herdr || echo "$HERDR_BIN"))"
+    return 0
+  fi
+  say "installing official static linux-aarch64 herdr binary..."
+  curl -fsSL https://herdr.dev/install.sh | sh
+}
+
+setup_sessions_link() {
+  mkdir -p "$CONFIG_DIR" "$SESSIONS_TARGET"
+  chmod 700 "$SESSIONS_TARGET"
+
+  if [ -L "$SESSIONS_LINK" ]; then
+    local cur
+    cur=$(readlink "$SESSIONS_LINK")
+    if [ "$cur" = "$SESSIONS_TARGET" ]; then
+      say "sessions symlink OK: $SESSIONS_LINK -> $SESSIONS_TARGET"
+      return 0
+    fi
+    say "updating sessions symlink: $SESSIONS_LINK -> $SESSIONS_TARGET (was $cur)"
+    ln -sfn "$SESSIONS_TARGET" "$SESSIONS_LINK"
+    return 0
+  fi
+
+  if [ -d "$SESSIONS_LINK" ]; then
+    # Move any existing session state into the short /tmp target before replacing with symlink.
+    if [ -n "$(ls -A "$SESSIONS_LINK" 2>/dev/null)" ]; then
+      cp -a "$SESSIONS_LINK"/. "$SESSIONS_TARGET"/
+    fi
+    rm -rf "$SESSIONS_LINK"
+  fi
+  ln -s "$SESSIONS_TARGET" "$SESSIONS_LINK"
+  say "linked $SESSIONS_LINK -> $SESSIONS_TARGET (keeps unix sockets under 108 bytes in proot)"
+}
+
+seed_config() {
+  if [ -e "$CONFIG_FILE" ]; then
+    say "keeping existing $CONFIG_FILE"
+    if ! grep -Eq '^[[:space:]]*manage_ssh_config[[:space:]]*=[[:space:]]*false' "$CONFIG_FILE"; then
+      say "note: for 'herdr --remote' under proot, add under [remote]: manage_ssh_config = false"
+    fi
+    return 0
+  fi
+
+  cat > "$CONFIG_FILE" <<'EOF'
+# Seeded by omdroid-herdr-setup for Omdroid (proot on Android + foot). Yours to edit.
+
+[terminal]
+# foot uses Sixel, not Kitty graphics; disables pane graphics file checks under proot.
+kitty_graphics = false
+
+[ui]
+sidebar_collapsed_mode = "compact"
+mobile_width_threshold = 64
+
+[ui.toast]
+# Emits OSC 777/99 to foot (turned into Omarchy top-right toasts by boxes-toast).
+delivery = "terminal"
+
+[ui.sound]
+# Avoid waking host PulseAudio on background agent transitions.
+enabled = false
+
+[remote]
+# Proot cannot pass OpenSSH ControlMaster sockets; use plain ~/.ssh/config instead.
+manage_ssh_config = false
+EOF
+  say "wrote $CONFIG_FILE"
+}
+
+if [ "${1:-}" != "--config" ]; then
+  install_herdr
+fi
+setup_sessions_link
+seed_config
+
+say "done. Recommended on Pad 7: herdr --remote <ssh-host> (keeps server off proot tracer)."
+say "For local agents on Pad 7: run 'herdr' and enable integrations with 'herdr integration'."

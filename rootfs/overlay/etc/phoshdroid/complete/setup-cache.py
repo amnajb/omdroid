@@ -22,7 +22,12 @@ MAX_MISS_ENTRIES = 8
 HEX_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 MOBILE_UI_BEGIN = "-- >>> omdroid mobile ui >>>"
 MOBILE_UI_END = "-- <<< omdroid mobile ui <<<"
-COMPLETE_MARKERS = ("-- >>> omdroid complete >>>", "-- <<< omdroid complete <<<")
+COMPLETE_MARKERS = (
+    "-- >>> omdroid complete >>>",
+    "-- <<< omdroid complete <<<",
+    "-- >>> omdroid perf >>>",
+    "-- <<< omdroid perf <<<",
+)
 
 
 def strip_mobile_ui_block(raw):
@@ -205,7 +210,8 @@ def context(kind, script):
     links.update(usrbin / name for name in browsers)
     links.update(binary / name for name in (*browsers, "omarchy-system-lock", "omarchy-system-logout",
                  "omarchy-system-reboot", "omarchy-system-shutdown", "systemctl", "omdroid-session",
-                 "xdg-terminal-exec", "omarchy-default-terminal", "omdroid-codex", "omarchy-pkg-add-curated",
+                 "xdg-terminal-exec", "omarchy-default-terminal", "omasnap", "omdroid-theme-backgrounds",
+                 "omdroid-codex", "omarchy-pkg-add-curated",
                  "omdroid-gaming", "omdroid-retroarch", "omdroid-install-gaming-retroarch",
                  "omdroid-games-retro-install", "retroarch"))
     links.add(omarchy_bin / "omarchy-pkg-add-curated")
@@ -214,6 +220,7 @@ def context(kind, script):
                  for path in gaming.joinpath("applications").glob("*.desktop"))
     links.add(omarchy_bin / "omarchy-default-terminal")
     links.add(Path(env.get("OMDROID_COMPLETE_REAL_XTE", "/usr/bin/xdg-terminal-exec")))
+    links.add(Path(env.get("OMDROID_COMPLETE_REAL_OMASNAP", "/usr/bin/omasnap")))
     commands = [env.get("OMDROID_COMPLETE_NVIM", "nvim"), env.get("OMDROID_COMPLETE_NANO", "nano"), "brave", "bash"]
     # Capture both command resolution and executable permissions, including a
     # package installed later or a PATH override used by a test/developer.

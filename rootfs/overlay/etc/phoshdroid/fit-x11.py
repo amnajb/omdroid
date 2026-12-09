@@ -24,6 +24,9 @@ import time
 VERBOSE = bool(os.environ.get("FIT_X11_VERBOSE"))
 FIT_OUT = os.environ.get("FIT_X11_OUT", "/tmp/omarchy-fit")
 XEVENTS = os.environ.get("FIT_X11_XEVENTS", "1") != "0"
+# Settled fallback poll once a surface is fitted and root X events are subscribed.
+# Root resize events wake select() immediately; this only backs them up.
+IDLE_POLL = float(os.environ.get("FIT_X11_IDLE_POLL", "10.0"))
 
 STRUCTURE_NOTIFY_MASK = 1 << 17       # ConfigureNotify on the root window itself
 RR_SCREEN_CHANGE_NOTIFY_MASK = 1 << 0  # RandR RRScreenChangeNotify on root
@@ -204,14 +207,21 @@ def windows(dpy):
     return out
 
 
-def fit_once(dpy):
-    """Resize every surface that is not already exactly the target. Returns count moved."""
+def fit_pass(dpy):
+    """Resize every surface that is not already exactly the target.
+
+    Returns (moved, settled): `settled` is True when at least one surface exists
+    and every surface already matched the target without needing a resize.
+    """
     t = target(dpy)
     if not t:
-        return 0
+        return 0, False
     tw, th = t
+    wins = windows(dpy)
+    if not wins:
+        return 0, False
     moved = 0
-    for win, g, nm in windows(dpy):
+    for win, g, nm in wins:
         gx, gy, gw, gh = g
         if VERBOSE:
             print(f"win 0x{win:x} {gx},{gy} {gw}x{gh} name={nm!r}", flush=True)
@@ -219,7 +229,14 @@ def fit_once(dpy):
             x11.XMoveResizeWindow(dpy, win, 0, 0, tw, th)
             moved += 1
             print(f"fit-x11: 0x{win:x} {gw}x{gh}@{gx},{gy} -> {tw}x{th}@0,0", flush=True)
-    x11.XSync(dpy, 0)
+    if moved:
+        x11.XSync(dpy, 0)
+    return moved, moved == 0
+
+
+def fit_once(dpy):
+    """Resize every surface that is not already exactly the target. Returns count moved."""
+    moved, _ = fit_pass(dpy)
     return moved
 
 
@@ -283,8 +300,9 @@ def main(argv=None):
         return wait_mode(dpy, wait)
     fd = subscribe_root_events(dpy)
     while True:
-        fit_once(dpy)
-        wait_next(dpy, fd, poll)
+        _, settled = fit_pass(dpy)
+        delay = max(poll, IDLE_POLL) if (fd is not None and XEVENTS and settled) else poll
+        wait_next(dpy, fd, delay)
 
 
 if __name__ == "__main__":

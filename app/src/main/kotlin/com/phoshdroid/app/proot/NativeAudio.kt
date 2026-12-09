@@ -27,10 +27,13 @@ class NativeAudio(
     private val log: (String) -> Unit,
 ) {
     private var process: Process? = null
+    private var restartThread: Thread? = null
     @Volatile private var stopped = false
 
     @Synchronized fun start() {
         stopped = false
+        restartThread?.interrupt()
+        restartThread = null
         launch()
     }
 
@@ -75,20 +78,32 @@ class NativeAudio(
             if (stopped || process !== child) return
             process = null
         }
-        val delay = budget.next(System.currentTimeMillis())
+        val delay = budget.next(System.nanoTime() / 1_000_000L)
         if (delay == null) {
             log("audio: native output exited too often; not restarting until the next session")
             return
         }
-        Thread({
-            Thread.sleep(delay)
+        val thread = Thread({
+            try {
+                Thread.sleep(delay)
+            } catch (_: InterruptedException) {
+                return@Thread
+            }
+            if (stopped) return@Thread
             log("audio: restarting native output")
             launch()
-        }, "NativeAudioRestart").apply { isDaemon = true; start() }
+        }, "NativeAudioRestart").apply { isDaemon = true }
+        synchronized(this) {
+            if (stopped || process?.isAlive == true) return
+            restartThread = thread
+        }
+        thread.start()
     }
 
     @Synchronized fun stop() {
         stopped = true
+        restartThread?.interrupt()
+        restartThread = null
         val child = process ?: return
         process = null
         ProcessStop.stopAsync("NativeAudioStop", JavaProcessStoppable(child), 1000, 1000) {

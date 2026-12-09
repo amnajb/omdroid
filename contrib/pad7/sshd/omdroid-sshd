@@ -42,8 +42,15 @@ SetEnv OMDROID_SSH=1
 Subsystem sftp $HOME/.local/bin/omdroid-sftp-server
 EOF
   mkdir -p "$HOME/.local/bin"
-  printf '%s\n' '#!/bin/sh' '# omdroid: sftp-server with the proot dumpable shim (see omdroid-sshd)' \
-    'LD_PRELOAD=$HOME/.local/lib/libomdroid-sftp-shim.so exec /usr/lib/ssh/sftp-server "$@"' > "$HOME/.local/bin/omdroid-sftp-server"
+  cat > "$HOME/.local/bin/omdroid-sftp-server" <<'WRAP'
+#!/bin/sh
+# omdroid: sftp-server with the proot dumpable shim (see omdroid-sshd)
+SHIM="$HOME/.local/lib/libomdroid-sftp-shim.so"
+if [ -f "$SHIM" ]; then
+  LD_PRELOAD="$SHIM" exec /usr/lib/ssh/sftp-server "$@"
+fi
+exec /usr/lib/ssh/sftp-server "$@"
+WRAP
   chmod 755 "$HOME/.local/bin/omdroid-sftp-server"
   [ -f "$HOME/.local/lib/libomdroid-sftp-shim.so" ] || echo "omdroid-sshd: note: ~/.local/lib/libomdroid-sftp-shim.so missing, SFTP will fail"
   touch "$HOME/.ssh/authorized_keys"; chmod 600 "$HOME/.ssh/authorized_keys"
@@ -51,21 +58,29 @@ EOF
 }
 
 running() { [ -f "$S/sshd.pid" ] && kill -0 "$(cat "$S/sshd.pid")" 2>/dev/null; }
+super_running() { [ -f "$S/super.pid" ] && kill -0 "$(cat "$S/super.pid")" 2>/dev/null; }
 
 case ${1:-start} in
   setup) setup ;;
   run)
     [ -f "$D/sshd_config" ] || setup
+    echo $$ > "$S/super.pid"
+    trap 'rm -f "$S/super.pid"; running && kill "$(cat "$S/sshd.pid")" 2>/dev/null || true; exit 0' INT TERM EXIT
     while :; do
-      running || "$SSHD" -f "$D/sshd_config" -E "$S/sshd.log"
-      sleep 10
+      # Foreground mode (-D): blocks on sshd with zero idle polling wakeups under proot.
+      "$SSHD" -D -f "$D/sshd_config" -E "$S/sshd.log" || true
+      sleep 2
     done ;;
   start)
     [ -f "$D/sshd_config" ] || setup
-    if pgrep -f "omdroid-sshd run" >/dev/null; then echo "omdroid-sshd: already supervised"; exit 0; fi
+    if super_running || running; then echo "omdroid-sshd: already running"; exit 0; fi
     setsid -f "$0" run </dev/null >/dev/null 2>&1
     sleep 1; running && echo "omdroid-sshd: listening on $PORT" || echo "omdroid-sshd: starting (see $0 log)" ;;
-  stop) pkill -f "omdroid-sshd run"; running && kill "$(cat "$S/sshd.pid")"; echo stopped ;;
+  stop)
+    super_running && kill "$(cat "$S/super.pid")" 2>/dev/null || true
+    rm -f "$S/super.pid"
+    running && kill "$(cat "$S/sshd.pid")" 2>/dev/null || true
+    echo stopped ;;
   status) running && echo "running (pid $(cat "$S/sshd.pid"), port $PORT)" || echo "not running" ;;
   log) tail -n 40 "$S/sshd.log" ;;
   *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;

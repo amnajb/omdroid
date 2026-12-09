@@ -182,6 +182,24 @@ class GuestOverlayTest {
     }
 
     @Test
+    fun `sets the executable bit on extensionless complete, gaming and audio scripts`() {
+        GuestOverlay.sync(
+            mapOf(
+                "etc/phoshdroid/audio/omdroid-cliamp" to "#!/bin/bash\n".toByteArray(),
+                "etc/phoshdroid/complete/bin/omasnap" to "#!/bin/bash\n".toByteArray(),
+                "etc/phoshdroid/gaming/bin/omdroid-gaming" to "#!/bin/bash\n".toByteArray(),
+                "etc/phoshdroid/gaming/applications/omdroid-android-moonlight.desktop" to "[Desktop Entry]\n".toByteArray(),
+            ),
+            guestRoot,
+        )
+
+        assertEquals("rwxr-xr-x", permissions(File(guestRoot, "etc/phoshdroid/audio/omdroid-cliamp")))
+        assertEquals("rwxr-xr-x", permissions(File(guestRoot, "etc/phoshdroid/complete/bin/omasnap")))
+        assertEquals("rwxr-xr-x", permissions(File(guestRoot, "etc/phoshdroid/gaming/bin/omdroid-gaming")))
+        assertEquals('-', permissions(File(guestRoot, "etc/phoshdroid/gaming/applications/omdroid-android-moonlight.desktop"))[2])
+    }
+
+    @Test
     fun `rejects a path that tries to leave the guest root`() {
         val changed = GuestOverlay.sync(mapOf("../escape.sh" to "x".toByteArray()), guestRoot)
 
