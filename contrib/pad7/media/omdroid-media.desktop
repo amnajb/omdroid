@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Media Player
+GenericName=Local Video & Music Player
+Comment=Play offline movies and music from ~/Videos, ~/Music, and ~/Phone with mpv
+Exec=sh -c '"$HOME/.local/bin/omdroid-media" %F'
+Icon=multimedia-video-player
+Terminal=false
+Categories=AudioVideo;Video;Player;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mp2t;video/ogg;audio/mpeg;audio/flac;audio/ogg;audio/mp4;audio/opus;audio/wav;audio/aac;
+Keywords=video;movie;music;mpv;media;offline;
+StartupNotify=false

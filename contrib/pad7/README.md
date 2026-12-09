@@ -55,3 +55,12 @@ The gaming port lives in the overlay (`rootfs/overlay/etc/phoshdroid/gaming/`, d
   `~/.config/herdr/sessions -> /tmp/h` (required so Unix domain sockets stay under Linux's 108-byte
   `sun_path` limit under proot), and seeds Pad-7-friendly defaults (`manage_ssh_config = false` for
   `herdr --remote`, `kitty_graphics = false`, `sound.enabled = false`). See `herdr/README.md`.
+
+## media/
+- `omdroid-cliamp-header` — non-invasive header mode for `cliamp`: toggles between a slim pinned
+  top-header strip (returns focus to your coding window), a zero-overlay top-bar `omarchy.media`
+  MPRIS pill (`special:music` + live `shell.json` reload), and full tiled mode.
+- `omdroid-media` — offline local movies & music player around `mpv` (48 kHz PulseAudio, Adreno
+  Wayland GPU + `wlshm` fallback, touch-scaled OSC, resume-on-quit, Unicode library browser across
+  `~/Videos`, `~/Music`, `~/Phone/Movies`, `~/Phone/Music`, `~/Phone/Download`, and `.desktop` /
+  `video/*` MIME defaults). See `media/README.md`.

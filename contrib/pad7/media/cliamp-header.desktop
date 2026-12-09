@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=cliamp (Header Mode)
+GenericName=Compact Music Player
+Comment=Toggle cliamp as a non-invasive pinned top header strip
+Exec=sh -c '"$HOME/.local/bin/omdroid-cliamp-header" toggle'
+Icon=cliamp
+Terminal=false
+Categories=Audio;Music;Player;AudioVideo;
+Keywords=music;cliamp;header;mini;player;
+StartupNotify=false

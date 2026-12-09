@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""omdroid-media — offline local movies & music player for Omdroid, backed by mpv.
+
+Plays local video and audio files from ~/Videos, ~/Music, ~/Phone/Movies, ~/Phone/Music,
+~/Phone/Download, and ~/Phone/DCIM with zero extra packages beyond mpv (already in the image):
+  - Native 48 kHz PulseAudio output (--ao=pulse --audio-samplerate=48000) matching the host
+    AAudio sink so PulseAudio avoids costly resampling CPU burn.
+  - Adreno KGSL / Wayland GPU presentation (--vo=gpu --gpu-context=wayland --profile=fast
+    --hwdec=no) with automatic --vo=wlshm fallback in software mode.
+  - Touch-friendly scaled OSC bottom bar, fuzzy subtitles (en/th/ja), and automatic
+    resume-on-quit saved in ~/.local/state/omdroid-media/watch_later.
+
+Usage:
+  omdroid-media [browse] [--kind all|video|audio]   Pick a local file or folder playlist
+  omdroid-media play <path...>                      Play file(s) or folder(s) directly
+  omdroid-media resume                              Resume the most recently played item
+  omdroid-media list [--kind all|video|audio]       List discovered local media files
+  omdroid-media ipc play-pause|next|prev|quit       Control a running mpv instance
+  omdroid-media install [--claim-audio]             Install scripts, .desktop entries, MIME
+                                                    defaults (video/*), and managed mpv.conf block
+  omdroid-media <path...>                           Shorthand for `omdroid-media play <path...>`
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+
+HOME = Path(os.environ.get("HOME", "/home/omarchy"))
+PHONE = Path(os.environ.get("OMDROID_PHONE_DIR", str(HOME / "Phone")))
+STATE_DIR = Path(os.environ.get("OMDROID_MEDIA_STATE", str(HOME / ".local/state/omdroid-media")))
+WATCH_LATER_DIR = STATE_DIR / "watch_later"
+LAST_FILE = STATE_DIR / "last.json"
+IPC_SOCK = os.environ.get("OMDROID_MPV_IPC", "/tmp/omdroid-mpv.sock")
+MPV_CONF = Path(os.environ.get("OMDROID_MPV_CONF", str(HOME / ".config/mpv/mpv.conf")))
+
+VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts", ".flv", ".wmv", ".ogv"}
+AUDIO_EXTS = {".mp3", ".flac", ".ogg", ".opus", ".m4a", ".wav", ".aac", ".wma", ".alac"}
+MEDIA_EXTS = VIDEO_EXTS | AUDIO_EXTS
+
+MPV_CONF_BEGIN = "# >>> omdroid-media >>>"
+MPV_CONF_END = "# <<< omdroid-media <<<"
+MPV_CONF_BLOCK = [
+    MPV_CONF_BEGIN,
+    "# Pad 7 / Omdroid tuning (managed by omdroid-media install; edit outside markers).",
+    "ao=pulse",
+    "audio-samplerate=48000",
+    "vo=gpu",
+    "gpu-context=wayland",
+    "profile=fast",
+    "hwdec=no",
+    "video-sync=audio",
+    "framedrop=vo",
+    "save-position-on-quit=yes",
+    "keep-open=yes",
+    "sub-auto=fuzzy",
+    "slang=en,th,ja",
+    "alang=en,ja,th",
+    "osc=yes",
+    "script-opts=osc-layout=bottombar,osc-scalewindowed=1.5,osc-scalefullscreen=1.5,osc-deadzonesize=0.8",
+    MPV_CONF_END,
+]
+
+VIDEO_MIMES = [
+    "video/mp4",
+    "video/x-matroska",
+    "video/webm",
+    "video/quicktime",
+    "video/x-msvideo",
+    "video/mp2t",
+    "video/ogg",
+]
+AUDIO_MIMES = [
+    "audio/mpeg",
+    "audio/flac",
+    "audio/ogg",
+    "audio/mp4",
+    "audio/opus",
+    "audio/wav",
+    "audio/aac",
+]
+
+
+def notify(title, body, urgency="normal"):
+    if shutil.which("omarchy-notification-send"):
+        subprocess.run(
+            ["omarchy-notification-send", "--app-name", "Media Player", "-u", urgency, title, body],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+    elif shutil.which("notify-send"):
+        subprocess.run(
+            ["notify-send", "-a", "Media Player", "-u", urgency, "--", title, body],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+    else:
+        print(f"{title}: {body}", file=sys.stderr)
+
+
+def media_roots():
+    override = os.environ.get("OMDROID_MEDIA_DIRS")
+    if override:
+        return [Path(p) for p in override.split(":") if p]
+    return [
+        HOME / "Videos",
+        PHONE / "Movies",
+        PHONE / "Download",
+        PHONE / "DCIM",
+        HOME / "Music",
+        PHONE / "Music",
+        HOME / "Downloads",
+    ]
+
+
+def allowed_exts(kind):
+    if kind == "video":
+        return VIDEO_EXTS
+    if kind == "audio":
+        return AUDIO_EXTS
+    return MEDIA_EXTS
+
+
+def discover_media(kind="all", max_depth=4):
+    """Return (folders, files) found across local and ~/Phone media directories."""
+    exts = allowed_exts(kind)
+    seen_files = set()
+    files = []
+    folders_counts = {}
+
+    for root in media_roots():
+        if not root.is_dir():
+            continue
+        try:
+            root_depth = len(root.resolve().parts)
+        except OSError:
+            continue
+        for cur, dirs, filenames in os.walk(root, onerror=lambda _e: None):
+            cur_p = Path(cur)
+            try:
+                depth = len(cur_p.resolve().parts) - root_depth
+            except OSError:
+                continue
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            if depth >= max_depth:
+                dirs[:] = []
+            matched_here = 0
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                fp = cur_p / fname
+                if fp.suffix.lower() not in exts:
+                    continue
+                key = str(fp)
+                if key in seen_files:
+                    continue
+                seen_files.add(key)
+                try:
+                    st = fp.stat()
+                    mtime, size = st.st_mtime, st.st_size
+                except OSError:
+                    mtime, size = 0.0, 0
+                files.append({"path": fp, "mtime": mtime, "size": size,
+                              "is_video": fp.suffix.lower() in VIDEO_EXTS})
+                matched_here += 1
+            if matched_here >= 2:
+                folders_counts[cur_p] = folders_counts.get(cur_p, 0) + matched_here
+
+    files.sort(key=lambda item: (-item["mtime"], item["path"].name.lower()))
+    folders = sorted(
+        ({"path": p, "count": cnt} for p, cnt in folders_counts.items()),
+        key=lambda item: str(item["path"]).lower(),
+    )
+    return folders, files
+
+
+def fmt_size(num):
+    for unit in ("B", "KB", "MB", "GB"):
+        if num < 1024 or unit == "GB":
+            return f"{num:.0f}{unit}" if unit in ("B", "KB") else f"{num:.1f}{unit}"
+        num /= 1024.0
+    return f"{num:.1f}GB"
+
+
+def short_path(path):
+    s = str(path)
+    h = str(HOME)
+    if s.startswith(h + "/"):
+        return "~/" + s[len(h) + 1:]
+    return s
+
+
+def save_last(paths):
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        LAST_FILE.write_text(json.dumps({"paths": [str(p) for p in paths]}, ensure_ascii=False, indent=2) + "\n")
+    except OSError:
+        pass
+
+
+def load_last():
+    try:
+        data = json.loads(LAST_FILE.read_text(encoding="utf-8"))
+        paths = [Path(p) for p in data.get("paths", []) if Path(p).exists()]
+        return paths
+    except (OSError, ValueError):
+        return []
+
+
+def build_mpv_command(paths, software=False, fullscreen=False, extra_args=None):
+    WATCH_LATER_DIR.mkdir(parents=True, exist_ok=True)
+    vo = "wlshm" if (software or os.environ.get("OMDROID_GPU_MODE") == "software") else "gpu"
+    cmd = [
+        shutil.which("mpv") or "mpv",
+        "--ao=pulse",
+        "--audio-samplerate=48000",
+        f"--vo={vo}",
+        "--hwdec=no",
+        "--video-sync=audio",
+        "--framedrop=vo",
+        "--save-position-on-quit=yes",
+        f"--watch-later-directory={WATCH_LATER_DIR}",
+        "--keep-open=yes",
+        "--sub-auto=fuzzy",
+        "--slang=en,th,ja",
+        "--alang=en,ja,th",
+        "--osc=yes",
+        "--script-opts=osc-layout=bottombar,osc-scalewindowed=1.5,osc-scalefullscreen=1.5,osc-deadzonesize=0.8",
+        f"--input-ipc-server={IPC_SOCK}",
+        "--force-window=yes",
+    ]
+    if vo == "gpu":
+        cmd += ["--gpu-context=wayland", "--profile=fast"]
+    if fullscreen:
+        cmd.append("--fs")
+    if extra_args:
+        cmd.extend(extra_args)
+    cmd.append("--")
+    cmd.extend(str(p) for p in paths)
+    return cmd
+
+
+def play_paths(paths, software=False, fullscreen=False, extra_args=None):
+    valid = [Path(p) for p in paths if Path(p).exists()]
+    if not valid:
+        notify("Media not found", "None of the selected files exist.")
+        return 1
+    if not shutil.which("mpv"):
+        notify("mpv not installed", "mpv is required for local media playback.")
+        return 1
+    save_last(valid)
+    env = dict(os.environ)
+    env.setdefault("PULSE_SERVER", "tcp:127.0.0.1:4715")
+    cmd = build_mpv_command(valid, software=software, fullscreen=fullscreen, extra_args=extra_args)
+    return subprocess.run(cmd, env=env, check=False).returncode
+
+
+def pick_media(kind="all"):
+    folders, files = discover_media(kind=kind)
+    last = load_last()
+    entries = []
+    if last:
+        label = f"▶ Resume: {last[0].name}" + (f" (+{len(last)-1})" if len(last) > 1 else "")
+        entries.append((label, last))
+    for f in folders:
+        entries.append((f"📁 Folder ({f['count']} items): {short_path(f['path'])}", [f["path"]]))
+    for item in files:
+        tag = "🎬" if item["is_video"] else "🎵"
+        entries.append((f"{tag} {item['path'].name}  [{fmt_size(item['size'])}]  ({short_path(item['path'].parent)})",
+                        [item["path"]]))
+
+    if not entries:
+        notify("No local media found", "Put videos or music in ~/Videos, ~/Music, or ~/Phone/Movies.")
+        return None
+
+    labels = [label for label, _ in entries]
+    chosen_label = None
+    if sys.stdin.isatty() and shutil.which("fzf"):
+        proc = subprocess.run(
+            ["fzf", "--prompt", "Media > ", "--height=85%", "--reverse", "--border"],
+            input="\n".join(labels), text=True, capture_output=True, check=False,
+        )
+        if proc.returncode == 0:
+            chosen_label = proc.stdout.strip()
+    elif shutil.which("omarchy-menu-select"):
+        proc = subprocess.run(
+            ["omarchy-menu-select", "Local Media", *labels],
+            text=True, capture_output=True, check=False,
+        )
+        if proc.returncode == 0:
+            chosen_label = proc.stdout.strip()
+    else:
+        for idx, lbl in enumerate(labels, 1):
+            print(f"{idx:3d}) {lbl}")
+        return None
+
+    if not chosen_label:
+        return None
+    for label, paths in entries:
+        if label == chosen_label:
+            return paths
+    return None
+
+
+def send_ipc(action):
+    payload_map = {
+        "play-pause": {"command": ["cycle", "pause"]},
+        "next": {"command": ["playlist-next"]},
+        "prev": {"command": ["playlist-prev"]},
+        "quit": {"command": ["quit"]},
+        "status": {"command": ["get_property", "media-title"]},
+    }
+    if not os.path.exists(IPC_SOCK):
+        print("omdroid-media: no running mpv instance", file=sys.stderr)
+        return 1
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(2.0)
+    try:
+        sock.connect(IPC_SOCK)
+        sock.sendall((json.dumps(payload_map[action]) + "\n").encode("utf-8"))
+        reply = sock.recv(4096).decode("utf-8", "replace").strip()
+        if reply:
+            print(reply)
+        return 0
+    except OSError as exc:
+        print(f"omdroid-media: ipc failed: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        sock.close()
+
+
+def apply_mpv_conf(path=MPV_CONF):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    out, skip, replaced = [], False, False
+    for line in lines:
+        if line == MPV_CONF_BEGIN:
+            out.extend(MPV_CONF_BLOCK)
+            skip, replaced = True, True
+            continue
+        if skip:
+            if line == MPV_CONF_END:
+                skip = False
+            continue
+        out.append(line)
+    if not replaced:
+        if out and out[-1] != "":
+            out.append("")
+        out.extend(MPV_CONF_BLOCK)
+    new_text = "\n".join(out) + "\n"
+    if not path.is_file() or path.read_text(encoding="utf-8") != new_text:
+        tmp = path.with_suffix(".conf.omdroid.tmp")
+        tmp.write_text(new_text, encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    return False
+
+
+def cmd_install(args):
+    src_dir = Path(__file__).resolve().parent
+    bin_dir = HOME / ".local/bin"
+    app_dir = HOME / ".local/share/applications"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    app_dir.mkdir(parents=True, exist_ok=True)
+
+    for script in ("omdroid-media", "omdroid-cliamp-header"):
+        src = src_dir / script
+        if src.is_file():
+            dst = bin_dir / script
+            if dst.resolve() != src.resolve():
+                shutil.copy2(src, dst)
+            dst.chmod(0o755)
+    for desktop in ("omdroid-media.desktop", "cliamp-header.desktop"):
+        src = src_dir / desktop
+        if src.is_file():
+            shutil.copy2(src, app_dir / desktop)
+
+    apply_mpv_conf()
+
+    if shutil.which("xdg-mime"):
+        mimes = list(VIDEO_MIMES) + (list(AUDIO_MIMES) if args.claim_audio else [])
+        subprocess.run(["xdg-mime", "default", "omdroid-media.desktop", *mimes], check=False)
+
+    print(f"Installed omdroid-media + omdroid-cliamp-header into {bin_dir}")
+    print(f"Updated managed block in {MPV_CONF}")
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    known = {"browse", "play", "resume", "list", "ipc", "install", "-h", "--help"}
+    if argv and argv[0] not in known and not argv[0].startswith("-"):
+        argv = ["play"] + argv
+
+    ap = argparse.ArgumentParser(description="Offline local media player for Omdroid (mpv).")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_br = sub.add_parser("browse", help="Pick a local movie, song, or folder to play")
+    p_br.add_argument("--kind", choices=["all", "video", "audio"], default="all")
+    p_br.add_argument("--software", action="store_true")
+    p_br.add_argument("--fs", action="store_true")
+
+    p_pl = sub.add_parser("play", help="Play file(s) or folder(s) directly")
+    p_pl.add_argument("paths", nargs="+")
+    p_pl.add_argument("--software", action="store_true")
+    p_pl.add_argument("--fs", action="store_true")
+
+    p_re = sub.add_parser("resume", help="Resume the most recently played media")
+    p_re.add_argument("--software", action="store_true")
+    p_re.add_argument("--fs", action="store_true")
+
+    p_ls = sub.add_parser("list", help="List discovered local media files")
+    p_ls.add_argument("--kind", choices=["all", "video", "audio"], default="all")
+    p_ls.add_argument("--json", action="store_true")
+
+    p_ipc = sub.add_parser("ipc", help="Control a running omdroid-media mpv instance")
+    p_ipc.add_argument("action", choices=["play-pause", "next", "prev", "quit", "status"])
+
+    p_in = sub.add_parser("install", help="Install launchers, MIME defaults, and mpv.conf tuning")
+    p_in.add_argument("--claim-audio", action="store_true",
+                      help="Also register omdroid-media as default for audio/* MIME types")
+
+    args = ap.parse_args(argv)
+    if args.cmd in (None, "browse"):
+        kind = getattr(args, "kind", "all")
+        chosen = pick_media(kind=kind)
+        if not chosen:
+            return 0
+        return play_paths(chosen, software=getattr(args, "software", False),
+                          fullscreen=getattr(args, "fs", False))
+    if args.cmd == "play":
+        return play_paths(args.paths, software=args.software, fullscreen=args.fs)
+    if args.cmd == "resume":
+        last = load_last()
+        if not last:
+            notify("Nothing to resume", "Play a local file first with omdroid-media.")
+            return 1
+        return play_paths(last, software=args.software, fullscreen=args.fs)
+    if args.cmd == "list":
+        folders, files = discover_media(kind=args.kind)
+        if args.json:
+            print(json.dumps({
+                "folders": [{"path": str(f["path"]), "count": f["count"]} for f in folders],
+                "files": [{"path": str(f["path"]), "size": f["size"], "video": f["is_video"]} for f in files],
+            }, ensure_ascii=False, indent=2))
+        else:
+            for item in files:
+                print(f"{'V' if item['is_video'] else 'A'}  {fmt_size(item['size']):>7s}  {short_path(item['path'])}")
+        return 0
+    if args.cmd == "ipc":
+        return send_ipc(args.action)
+    if args.cmd == "install":
+        return cmd_install(args)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

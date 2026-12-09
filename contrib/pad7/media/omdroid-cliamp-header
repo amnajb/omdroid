@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""omdroid-cliamp-header — non-invasive header mode for cliamp on Omdroid.
+
+Keeps music visible and controllable while coding without taking up a tile or
+stealing keyboard focus:
+
+  omdroid-cliamp-header [toggle]   Toggle between slim pinned top-header strip and full/tiled
+  omdroid-cliamp-header strip      Float + pin org.omarchy.cliamp as a slim top header strip
+                                   beneath omarchy-bar and restore focus to your coding window
+  omdroid-cliamp-header bar        Park cliamp silently in special:music and enable Omarchy's
+                                   built-in omarchy.media MPRIS pill in the top bar
+  omdroid-cliamp-header full       Restore cliamp to the current workspace as a normal tiled window
+  omdroid-cliamp-header cycle      Cycle strip -> bar -> full -> strip
+  omdroid-cliamp-header play-pause|next|prev|status
+                                   Control playback via MPRIS (playerctl -p cliamp)
+
+Environment overrides:
+  OMDROID_CLIAMP_HEADER_WIDTH=560        Logical strip width (clamped to monitor width - 32)
+  OMDROID_CLIAMP_HEADER_HEIGHT=92        Logical strip height
+  OMDROID_CLIAMP_HEADER_POS=top-center   top-center | top-right | top-left
+  OMDROID_CLIAMP_HEADER_FONT_SIZE=9      Compact foot font size when launching into strip mode
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+APP_ID = "org.omarchy.cliamp"
+TAG = "cliamp-header"
+PARK_WS = "special:music"
+HOME = Path(os.environ.get("HOME", "/home/omarchy"))
+SHELL_JSON = Path(os.environ.get("OMDROID_SHELL_JSON", str(HOME / ".config/omarchy/shell.json")))
+STATE_FILE = Path(os.environ.get("OMDROID_CLIAMP_HEADER_STATE",
+                                 str(HOME / ".local/state/omdroid/cliamp-header-mode")))
+
+DEFAULT_WIDTH = int(os.environ.get("OMDROID_CLIAMP_HEADER_WIDTH", "560"))
+DEFAULT_HEIGHT = int(os.environ.get("OMDROID_CLIAMP_HEADER_HEIGHT", "92"))
+DEFAULT_POS = os.environ.get("OMDROID_CLIAMP_HEADER_POS", "top-center")
+DEFAULT_FONT_SIZE = os.environ.get("OMDROID_CLIAMP_HEADER_FONT_SIZE", "9")
+
+
+def notify(title, body, urgency="low"):
+    if shutil.which("omarchy-notification-send"):
+        subprocess.run(
+            ["omarchy-notification-send", "--app-name", "cliamp", "-u", urgency, title, body],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+    elif shutil.which("notify-send"):
+        subprocess.run(
+            ["notify-send", "-a", "cliamp", "-u", urgency, "--", title, body],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+
+
+def hypr_json(cmd):
+    if not shutil.which("hyprctl"):
+        return None
+    proc = subprocess.run(["hyprctl", "-j", cmd], capture_output=True, text=True, check=False)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        return json.loads(proc.stdout)
+    except ValueError:
+        return None
+
+
+def hypr_dispatch(lua_expr, fallback_args=None):
+    proc = subprocess.run(["hyprctl", "dispatch", lua_expr], capture_output=True, text=True, check=False)
+    if proc.returncode == 0 and proc.stdout.strip() == "ok":
+        return True
+    if fallback_args:
+        proc2 = subprocess.run(["hyprctl", "dispatch", *fallback_args],
+                               capture_output=True, text=True, check=False)
+        return proc2.returncode == 0
+    return proc.returncode == 0
+
+
+def hypr_batch(lua_cmds):
+    joined = " ; ".join(f"dispatch {c}" for c in lua_cmds)
+    proc = subprocess.run(["hyprctl", "--batch", joined], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return False
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    return len(lines) == len(lua_cmds) and all(ln == "ok" for ln in lines)
+
+
+def find_cliamp_client(clients=None):
+    if clients is None:
+        clients = hypr_json("clients") or []
+    for c in clients:
+        cls = c.get("class") or c.get("initialClass") or ""
+        title = (c.get("title") or "").lower()
+        if cls == APP_ID or "cliamp" in cls.lower() or title == "cliamp":
+            return c
+    return None
+
+
+def active_window_address():
+    active = hypr_json("activewindow") or {}
+    return active.get("address") or ""
+
+
+def active_workspace_name():
+    ws = hypr_json("activeworkspace") or {}
+    return ws.get("name") or "1"
+
+
+def compute_strip_geometry(monitors, layers, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, pos=DEFAULT_POS):
+    """Compute logical (w, h, x, y) for the slim non-invasive header strip."""
+    mon = None
+    for m in monitors or []:
+        if m.get("focused") and not m.get("disabled"):
+            mon = m
+            break
+    if mon is None:
+        for m in monitors or []:
+            if not m.get("disabled"):
+                mon = m
+                break
+    if not mon:
+        return width, height, 200, 34
+
+    scale = float(mon.get("scale") or 1.0)
+    lw = int(round(mon.get("width", 1600) / scale))
+    lh = int(round(mon.get("height", 1068) / scale))
+    ox = int(mon.get("x", 0))
+    oy = int(mon.get("y", 0))
+
+    bar_h = 26
+    mname = mon.get("name", "")
+    levels = ((layers or {}).get(mname, {}) or {}).get("levels", {}) or {}
+    for items in levels.values():
+        for it in items or []:
+            if it.get("namespace") == "omarchy-bar" and it.get("h"):
+                bar_h = max(bar_h, int(it["h"]))
+
+    w = max(320, min(int(width), max(320, lw - 32)))
+    h = max(68, min(int(height), max(68, lh // 4)))
+    if pos == "top-left":
+        x = ox + 16
+    elif pos == "top-right":
+        x = ox + max(16, lw - w - 16)
+    else:
+        x = ox + max(16, (lw - w) // 2)
+    y = oy + bar_h + 6
+    return w, h, x, y
+
+
+def detect_mode(client):
+    if not client:
+        return "stopped"
+    ws = (client.get("workspace") or {}).get("name") or ""
+    if ws == PARK_WS:
+        return "bar"
+    tags = client.get("tags") or []
+    if TAG in tags or (client.get("floating") and client.get("pinned")):
+        return "strip"
+    return "full"
+
+
+def save_mode(mode):
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(mode + "\n")
+    except OSError:
+        pass
+
+
+def ensure_bar_media_widget(shell_json_path=SHELL_JSON):
+    """Add omarchy.media to ~/.config/omarchy/shell.json if not already present (idempotent)."""
+    try:
+        if shell_json_path.is_file():
+            data = json.loads(shell_json_path.read_text(encoding="utf-8"))
+        else:
+            data = {"version": 1}
+    except (OSError, ValueError):
+        return False, "unreadable shell.json"
+    if not isinstance(data, dict):
+        return False, "invalid shell.json"
+
+    bar = data.setdefault("bar", {})
+    if not isinstance(bar, dict):
+        return False, "invalid bar section"
+    layout = bar.setdefault("layout", {})
+    if not isinstance(layout, dict):
+        return False, "invalid bar.layout section"
+
+    for section in ("left", "centerStart", "center", "centerEnd", "right"):
+        for item in layout.get(section) or []:
+            if isinstance(item, dict) and item.get("id") == "omarchy.media":
+                return False, "already configured"
+
+    center_end = layout.setdefault("centerEnd", [])
+    if not isinstance(center_end, list):
+        return False, "invalid centerEnd"
+    center_end.append({"id": "omarchy.media"})
+
+    shell_json_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = shell_json_path.with_suffix(".json.omdroid.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, shell_json_path)
+    return True, "added omarchy.media to bar.layout.centerEnd"
+
+
+def reload_omarchy_shell_config():
+    exe = shutil.which("omarchy-shell")
+    if not exe:
+        omarchy = os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")
+        cand = os.path.join(omarchy, "bin", "omarchy-shell")
+        exe = cand if os.path.exists(cand) else None
+    if not exe:
+        return False
+    env = dict(os.environ)
+    if env.get("WAYLAND_DISPLAY") == "wayland-omarchy":
+        env.pop("WAYLAND_DISPLAY", None)
+    r = subprocess.run([exe, "shell", "reloadConfig"], capture_output=True, text=True, env=env, check=False)
+    return r.returncode == 0
+
+
+def launch_cliamp(compact=False):
+    cliamp = shutil.which("cliamp") or str(HOME / ".local/bin/cliamp")
+    foot = shutil.which("foot")
+    if not foot:
+        subprocess.Popen([cliamp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    cmd = [foot, "--app-id", APP_ID, "--title", "cliamp"]
+    if compact:
+        cmd += ["-o", "main.pad=4x2", "-o", f"main.font=monospace:size={DEFAULT_FONT_SIZE}"]
+    cmd += [cliamp]
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def wait_for_cliamp(timeout=6.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        c = find_cliamp_client()
+        if c and c.get("address"):
+            return c
+        time.sleep(0.15)
+    return None
+
+
+def apply_strip(args):
+    prev_focus = active_window_address()
+    client = find_cliamp_client()
+    launched = False
+    if not client:
+        launch_cliamp(compact=True)
+        launched = True
+        client = wait_for_cliamp()
+        if not client:
+            notify("cliamp header", "Launched cliamp, but Hyprland did not report its window yet.")
+            return 1
+
+    addr = client["address"]
+    win = f"address:{addr}"
+    ws_now = active_workspace_name()
+    w, h, x, y = compute_strip_geometry(
+        hypr_json("monitors"), hypr_json("layers"),
+        width=args.width, height=args.height, pos=args.pos,
+    )
+
+    cmds = []
+    if (client.get("workspace") or {}).get("name") != ws_now:
+        cmds.append(f'hl.dsp.window.move({{ window = "{win}", workspace = "{ws_now}", follow = false }})')
+    if not client.get("floating"):
+        cmds.append(f'hl.dsp.window.float({{ window = "{win}", action = "toggle" }})')
+    cmds.append(f'hl.dsp.window.resize({{ window = "{win}", x = {w}, y = {h} }})')
+    cmds.append(f'hl.dsp.window.move({{ window = "{win}", x = {x}, y = {y} }})')
+    if not client.get("pinned"):
+        cmds.append(f'hl.dsp.window.pin({{ window = "{win}" }})')
+    cmds.append(f'hl.dsp.window.alter_zorder({{ window = "{win}", mode = "top" }})')
+    if TAG not in (client.get("tags") or []):
+        cmds.append(f'hl.dsp.window.tag({{ window = "{win}", tag = "+{TAG}" }})')
+
+    if not hypr_batch(cmds):
+        for cmd in cmds:
+            hypr_dispatch(cmd)
+
+    # Non-invasive: return focus immediately to whatever coding window was active.
+    if prev_focus and prev_focus != addr:
+        hypr_dispatch(f'hl.dsp.focus({{ window = "address:{prev_focus}" }})',
+                      ["focuswindow", f"address:{prev_focus}"])
+    save_mode("strip")
+    if not args.quiet:
+        note = "Started in compact header strip" if launched else "Docked as pinned top header strip"
+        notify("cliamp header mode", note)
+    return 0
+
+
+def apply_bar(args):
+    prev_focus = active_window_address()
+    changed, msg = ensure_bar_media_widget()
+    if changed:
+        reload_omarchy_shell_config()
+    client = find_cliamp_client()
+    if client:
+        addr = client["address"]
+        win = f"address:{addr}"
+        cmds = []
+        if client.get("pinned"):
+            cmds.append(f'hl.dsp.window.pin({{ window = "{win}" }})')
+        if TAG in (client.get("tags") or []):
+            cmds.append(f'hl.dsp.window.tag({{ window = "{win}", tag = "-{TAG}" }})')
+        cmds.append(f'hl.dsp.window.move({{ window = "{win}", workspace = "{PARK_WS}", follow = false }})')
+        if not hypr_batch(cmds):
+            for cmd in cmds:
+                hypr_dispatch(cmd)
+        if prev_focus and prev_focus != addr:
+            hypr_dispatch(f'hl.dsp.focus({{ window = "address:{prev_focus}" }})',
+                          ["focuswindow", f"address:{prev_focus}"])
+    save_mode("bar")
+    if not args.quiet:
+        notify("cliamp bar mode", "Parked in background; controls show in the top bar while playing.")
+    return 0
+
+
+def apply_full(args):
+    client = find_cliamp_client()
+    if not client:
+        launch_cliamp(compact=False)
+        save_mode("full")
+        return 0
+    addr = client["address"]
+    win = f"address:{addr}"
+    ws_now = active_workspace_name()
+    cmds = []
+    if client.get("pinned"):
+        cmds.append(f'hl.dsp.window.pin({{ window = "{win}" }})')
+    if TAG in (client.get("tags") or []):
+        cmds.append(f'hl.dsp.window.tag({{ window = "{win}", tag = "-{TAG}" }})')
+    if (client.get("workspace") or {}).get("name") != ws_now:
+        cmds.append(f'hl.dsp.window.move({{ window = "{win}", workspace = "{ws_now}", follow = true }})')
+    if client.get("floating"):
+        cmds.append(f'hl.dsp.window.float({{ window = "{win}", action = "toggle" }})')
+    cmds.append(f'hl.dsp.focus({{ window = "{win}" }})')
+    if not hypr_batch(cmds):
+        for cmd in cmds:
+            hypr_dispatch(cmd)
+    save_mode("full")
+    return 0
+
+
+def mpris_control(action):
+    if not shutil.which("playerctl"):
+        notify("playerctl missing", "Install playerctl to control cliamp over MPRIS.")
+        return 1
+    if action == "status":
+        r = subprocess.run(
+            ["playerctl", "-p", "cliamp", "metadata", "--format", "{{status}}: {{artist}} - {{title}}"],
+            capture_output=True, text=True, check=False,
+        )
+        print(r.stdout.strip() if r.returncode == 0 else "cliamp: not playing")
+        return r.returncode
+    verb = {"play-pause": "play-pause", "next": "next", "prev": "previous"}[action]
+    return subprocess.run(["playerctl", "-p", "cliamp", verb], check=False).returncode
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Non-invasive header mode for cliamp on Omdroid.")
+    ap.add_argument("action", nargs="?", default="toggle",
+                    choices=["toggle", "strip", "bar", "full", "cycle", "play-pause", "next", "prev", "status"])
+    ap.add_argument("--width", type=int, default=DEFAULT_WIDTH)
+    ap.add_argument("--height", type=int, default=DEFAULT_HEIGHT)
+    ap.add_argument("--pos", choices=["top-center", "top-right", "top-left"], default=DEFAULT_POS)
+    ap.add_argument("-q", "--quiet", action="store_true")
+    args = ap.parse_args(argv)
+
+    if args.action in ("play-pause", "next", "prev", "status"):
+        return mpris_control(args.action)
+
+    cur = detect_mode(find_cliamp_client())
+    if args.action == "toggle":
+        return apply_full(args) if cur == "strip" else apply_strip(args)
+    if args.action == "cycle":
+        if cur == "strip":
+            return apply_bar(args)
+        if cur == "bar":
+            return apply_full(args)
+        return apply_strip(args)
+    if args.action == "strip":
+        return apply_strip(args)
+    if args.action == "bar":
+        return apply_bar(args)
+    if args.action == "full":
+        return apply_full(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
