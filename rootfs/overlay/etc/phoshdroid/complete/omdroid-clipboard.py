@@ -28,6 +28,7 @@ Switch: OMDROID_CLIPBOARD_BRIDGE=0 keeps this from being started at all (the
 complete hook reads it).
 """
 import ctypes
+import hashlib
 import os
 import select
 import subprocess
@@ -37,6 +38,8 @@ import time
 VERBOSE = "-v" in sys.argv[1:] or bool(os.environ.get("OMDROID_CLIPBOARD_DEBUG"))
 LOG_PATH = os.environ.get("OMDROID_CLIPBOARD_LOG", "/tmp/omdroid-clipboard.log")
 MAX_BYTES = int(os.environ.get("OMDROID_CLIPBOARD_MAX", "1048576"))
+MAX_IMAGE_BYTES = int(os.environ.get("OMDROID_CLIPBOARD_IMAGE_MAX", str(8 * 1024 * 1024)))
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 DISPLAY = os.environ.get("DISPLAY", ":0")
 X_WAIT = float(os.environ.get("OMDROID_CLIPBOARD_X_WAIT", "60"))
 WL_WAIT = float(os.environ.get("OMDROID_CLIPBOARD_WL_WAIT", "60"))
@@ -161,11 +164,16 @@ class Bridge:
         self.a_string = atom(dpy, "STRING")
         self.a_text = atom(dpy, "TEXT")
         self.a_text_plain = atom(dpy, "text/plain;charset=utf-8")
+        self.a_png = atom(dpy, "image/png")
         self.a_prop = atom(dpy, "OMDROID_CLIPBOARD")
         self.window = x11.XCreateSimpleWindow(dpy, self.root, -10, -10, 1, 1, 0, 0, 0)
         self.last_text = None        # the text we believe both sides hold
         self.last_set_on_x = None    # the text we last made the X selection owner for
-        self.pending = None          # text expected in the next SelectionNotify
+        self.last_image_hash = None  # sha256 of the PNG we believe both sides hold
+        self.last_set_image = None   # raw PNG bytes we serve on X when current_x_kind == "image/png"
+        self.last_set_image_hash = None
+        self.current_x_kind = None   # "text" | "image/png" | None
+        self.pending = None          # ("targets"|"text"|"image/png", timestamp)
         self.wl: "WaylandWatch | None" = None   # set once the watch starts
         self.copies = []             # live wl-copy processes, newest last
         ev = ctypes.c_int()
@@ -187,31 +195,53 @@ class Bridge:
         debug("x: CLIPBOARD owner=%#x" % (owner or 0))
         if owner in (0, self.window):
             return
-        self.pending = time.time()
-        x11.XConvertSelection(self.dpy, self.a_clipboard, self.a_utf8, self.a_prop,
+        self.pending = ("targets", time.time())
+        x11.XConvertSelection(self.dpy, self.a_clipboard, self.a_targets, self.a_prop,
                               self.window, CurrentTime)
         x11.XFlush(self.dpy)
 
-    def read_property(self):
+    def read_property_raw(self, req_type, max_bytes):
         actual_type = Atom()
         actual_format = ctypes.c_int()
         nitems = ctypes.c_ulong()
         after = ctypes.c_ulong()
         data = ctypes.POINTER(ctypes.c_ubyte)()
         status = x11.XGetWindowProperty(self.dpy, self.window, self.a_prop, 0,
-                                        max(1, MAX_BYTES // 4), False, self.a_utf8,
+                                        max(1, max_bytes // 4), False, req_type,
                                         ctypes.byref(actual_type),
                                         ctypes.byref(actual_format),
                                         ctypes.byref(nitems), ctypes.byref(after),
                                         ctypes.byref(data))
         if status != 0 or not data:
-            return None
+            return None, 0, 0, 0
         try:
-            raw = ctypes.string_at(data, nitems.value if actual_format.value == 8
-                                   else nitems.value * 4)
+            if actual_format.value == 8:
+                nbytes = nitems.value
+            elif actual_format.value == 16:
+                nbytes = nitems.value * 2
+            elif actual_format.value == 32:
+                nbytes = nitems.value * ctypes.sizeof(ctypes.c_ulong)
+            else:
+                nbytes = 0
+            raw = ctypes.string_at(data, nbytes) if nbytes else b""
         finally:
             x11.XFree(ctypes.cast(data, ctypes.c_void_p))
-        if after.value:
+        return raw, actual_type.value, actual_format.value, after.value
+
+    def read_targets(self):
+        raw, _, fmt, _ = self.read_property_raw(ctypes.c_ulong(0), 65536)
+        if not raw or fmt != 32:
+            return []
+        unit = ctypes.sizeof(ctypes.c_ulong)
+        count = len(raw) // unit
+        arr = (ctypes.c_ulong * count).from_buffer_copy(raw[:count * unit])
+        return list(arr)
+
+    def read_property(self):
+        raw, _, _, after = self.read_property_raw(ctypes.c_ulong(0), MAX_BYTES)
+        if raw is None:
+            return None
+        if after:
             raw = raw[:MAX_BYTES]
         try:
             text = raw.decode("utf-8", "replace")
@@ -221,12 +251,17 @@ class Bridge:
             text = text[:-1]
         return text
 
-    def to_wayland(self, text):
-        if not text or text == self.last_text:
-            return
-        # wl-copy can stay in the foreground while it serves the selection; a
-        # blocking wait here stalls this loop, and the loop is what notices the
-        # next Android copy. Start it, hand it the text, keep the handle.
+    def read_image_property(self):
+        raw, _, fmt, after = self.read_property_raw(ctypes.c_ulong(0), MAX_IMAGE_BYTES)
+        if raw is None or fmt != 8 or after > 0:
+            if after > 0:
+                say("x -> wayland: image exceeded %d byte cap; skipped" % MAX_IMAGE_BYTES)
+            return None
+        if not raw.startswith(PNG_MAGIC):
+            return None
+        return raw
+
+    def _spawn_wl_copy(self, args, payload):
         try:
             env = dict(os.environ)
             # Both halves must speak to the compositor the watch found: the hook
@@ -234,42 +269,103 @@ class Bridge:
             # wl-copy sent there leaves Hyprland's clipboard empty.
             if self.wl is not None and self.wl.display:
                 env["WAYLAND_DISPLAY"] = self.wl.display
-            proc = subprocess.Popen(["wl-copy"], stdin=subprocess.PIPE,
+            proc = subprocess.Popen(args, stdin=subprocess.PIPE,
                                     stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, env=env)
             if proc.stdin is None:
-                return
-            proc.stdin.write(text.encode("utf-8"))
+                return False
+            proc.stdin.write(payload)
             proc.stdin.close()
         except Exception as exc:  # noqa: BLE001 - a clipboard failure must not kill us
             say("wl-copy failed: %s" % exc)
-            return
+            return False
         self.copies.append(proc)
         self.copies = [p for p in self.copies if p.poll() is None][-4:]
+        return True
+
+    def to_wayland(self, text):
+        if not text or text == self.last_text:
+            return
+        if not self._spawn_wl_copy(["wl-copy"], text.encode("utf-8")):
+            return
         self.last_text = text
-        # The X selection already holds this text (it came from there), so a
-        # later Wayland change carrying the same text must not re-own it: that
-        # would hand Xlorie the same clipboard again.
         self.last_set_on_x = text
+        self.last_image_hash = None
         say("x -> wayland: %d chars" % len(text))
+
+    def to_wayland_image(self, png_bytes):
+        if not png_bytes:
+            return
+        digest = hashlib.sha256(png_bytes).hexdigest()
+        if digest == self.last_image_hash:
+            return
+        if not self._spawn_wl_copy(["wl-copy", "--type", "image/png"], png_bytes):
+            return
+        self.last_image_hash = digest
+        self.last_set_image = png_bytes
+        self.last_set_image_hash = digest
+        self.last_text = None
+        say("x -> wayland: image/png %d bytes" % len(png_bytes))
+
+    def handle_selection_notify(self):
+        if not self.pending:
+            return
+        stage, _ = self.pending
+        self.pending = None
+        if stage == "targets":
+            offered = set(self.read_targets())
+            text_atoms = {self.a_utf8, self.a_string, self.a_text, self.a_text_plain}
+            if offered & text_atoms or not offered:
+                self.pending = ("text", time.time())
+                x11.XConvertSelection(self.dpy, self.a_clipboard, self.a_utf8, self.a_prop,
+                                      self.window, CurrentTime)
+                x11.XFlush(self.dpy)
+            elif self.a_png in offered:
+                self.pending = ("image/png", time.time())
+                x11.XConvertSelection(self.dpy, self.a_clipboard, self.a_png, self.a_prop,
+                                      self.window, CurrentTime)
+                x11.XFlush(self.dpy)
+        elif stage == "text":
+            self.to_wayland(self.read_property())
+        elif stage == "image/png":
+            self.to_wayland_image(self.read_image_property())
 
     # --- Wayland -> X ---
     def own_selection(self, text):
         self.last_text = text
         self.last_set_on_x = text
+        self.last_image_hash = None
+        self.current_x_kind = "text"
         x11.XSetSelectionOwner(self.dpy, self.a_clipboard, self.window, CurrentTime)
         x11.XFlush(self.dpy)
         say("wayland -> x: %d chars" % len(text))
 
-    def to_x(self, text):
-        if not text:
+    def own_image_selection(self, png_bytes, digest):
+        self.last_image_hash = digest
+        self.last_set_image = png_bytes
+        self.last_set_image_hash = digest
+        self.last_text = None
+        self.current_x_kind = "image/png"
+        x11.XSetSelectionOwner(self.dpy, self.a_clipboard, self.window, CurrentTime)
+        x11.XFlush(self.dpy)
+        say("wayland -> x: image/png %d bytes" % len(png_bytes))
+
+    def to_x(self, item):
+        if not item:
             return
-        if text == self.last_text and text == self.last_set_on_x:
-            return
-        self.own_selection(text)
+        kind, payload = item
+        if kind == "text":
+            if not payload or (payload == self.last_text and payload == self.last_set_on_x):
+                return
+            self.own_selection(payload)
+        elif kind == "image/png":
+            digest = hashlib.sha256(payload).hexdigest()
+            if digest == self.last_image_hash and digest == self.last_set_image_hash:
+                return
+            self.own_image_selection(payload, digest)
 
     def serve_request(self, ev):
-        if ev.selection != self.a_clipboard or self.last_set_on_x is None:
+        if ev.selection != self.a_clipboard or self.current_x_kind is None:
             return
         reply = XSelectionEvent()
         reply.type = SelectionNotify
@@ -279,20 +375,37 @@ class Bridge:
         reply.target = ev.target
         reply.time = ev.time
         reply.property = ev.property
-        text = self.last_set_on_x.encode("utf-8")[:MAX_BYTES]
-        if ev.target == self.a_targets:
-            targets = (Atom * 4)(self.a_utf8, self.a_string, self.a_text, self.a_text_plain)
-            x11.XChangeProperty(self.dpy, ev.requestor, ev.property, ctypes.c_ulong(4),
-                                32, 0, ctypes.cast(targets, ctypes.c_char_p), 4)
-            debug("x: answered TARGETS for %#x" % ev.requestor)
-        elif ev.target in (self.a_utf8, self.a_string, self.a_text, self.a_text_plain):
-            x11.XChangeProperty(self.dpy, ev.requestor, ev.property, self.a_utf8, 8, 0,
-                                ctypes.cast(ctypes.c_char_p(text), ctypes.c_char_p),
-                                len(text))
-            debug("x: answered %d chars for %#x" % (len(text), ev.requestor))
+        if self.current_x_kind == "image/png" and self.last_set_image is not None:
+            if ev.target == self.a_targets:
+                targets = (Atom * 1)(self.a_png)
+                x11.XChangeProperty(self.dpy, ev.requestor, ev.property, ctypes.c_ulong(4),
+                                    32, 0, ctypes.cast(targets, ctypes.c_char_p), 1)
+                debug("x: answered TARGETS (image/png) for %#x" % ev.requestor)
+            elif ev.target == self.a_png:
+                buf = ctypes.create_string_buffer(self.last_set_image, len(self.last_set_image))
+                x11.XChangeProperty(self.dpy, ev.requestor, ev.property, self.a_png, 8, 0,
+                                    ctypes.cast(buf, ctypes.c_char_p), len(self.last_set_image))
+                debug("x: answered image/png %d bytes for %#x" % (len(self.last_set_image), ev.requestor))
+            else:
+                reply.property = 0
+                debug("x: refused target %#x (holding image/png)" % ev.target)
+        elif self.last_set_on_x is not None:
+            text = self.last_set_on_x.encode("utf-8")[:MAX_BYTES]
+            if ev.target == self.a_targets:
+                targets = (Atom * 4)(self.a_utf8, self.a_string, self.a_text, self.a_text_plain)
+                x11.XChangeProperty(self.dpy, ev.requestor, ev.property, ctypes.c_ulong(4),
+                                    32, 0, ctypes.cast(targets, ctypes.c_char_p), 4)
+                debug("x: answered TARGETS for %#x" % ev.requestor)
+            elif ev.target in (self.a_utf8, self.a_string, self.a_text, self.a_text_plain):
+                x11.XChangeProperty(self.dpy, ev.requestor, ev.property, self.a_utf8, 8, 0,
+                                    ctypes.cast(ctypes.c_char_p(text), ctypes.c_char_p),
+                                    len(text))
+                debug("x: answered %d chars for %#x" % (len(text), ev.requestor))
+            else:
+                reply.property = 0  # refuse
+                debug("x: refused target %#x" % ev.target)
         else:
-            reply.property = 0  # refuse
-            debug("x: refused target %#x" % ev.target)
+            reply.property = 0
         x11.XSendEvent(self.dpy, ev.requestor, False, NoEventMask, ctypes.byref(reply))
         x11.XFlush(self.dpy)
 
@@ -301,9 +414,9 @@ class Bridge:
         if not self.wl:
             return
         self.wl.drain()
-        text = self.wl.take()
-        if text is not None:
-            self.to_x(text)
+        item = self.wl.take()
+        if item is not None:
+            self.to_x(item)
         self.wl.check()
 
     def run(self):
@@ -324,9 +437,7 @@ class Bridge:
                     self.serve_request(ctypes.cast(buf, ctypes.POINTER(
                         XSelectionRequestEvent)).contents)
                 elif etype == SelectionNotify:
-                    if self.pending:
-                        self.pending = None
-                        self.to_wayland(self.read_property())
+                    self.handle_selection_notify()
                 elif self.xfixes_base is not None and etype == self.xfixes_base:
                     self.handle_x_changed()
             self.pump_wl()
@@ -440,7 +551,11 @@ class WaylandWatch:
             say("wl-paste watch restarted")
 
     def take(self):
-        """The newest text from the guest clipboard, once per change."""
+        """The newest clipboard payload from the guest, once per change.
+
+        Returns ("image/png", bytes) for a bounded PNG image, ("text", str) for UTF-8
+        text, or None when unchanged or oversized.
+        """
         try:
             st = os.stat(self.path)
         except OSError:
@@ -451,10 +566,22 @@ class WaylandWatch:
         self.stamp = stamp
         try:
             with open(self.path, "rb") as fh:
-                raw = fh.read(MAX_BYTES)
+                raw = fh.read(MAX_IMAGE_BYTES + 1)
         except OSError:
             return None
-        return raw.decode("utf-8", "replace")
+        return classify_payload(raw)
+
+
+def classify_payload(raw):
+    """Classify raw wl-paste bytes as bounded ("image/png", bytes) or ("text", str)."""
+    if not raw:
+        return None
+    if raw.startswith(PNG_MAGIC):
+        if len(raw) > MAX_IMAGE_BYTES:
+            say("wayland -> x: image exceeded %d byte cap; skipped" % MAX_IMAGE_BYTES)
+            return None
+        return ("image/png", raw)
+    return ("text", raw[:MAX_BYTES].decode("utf-8", "replace"))
 
 
 def main():

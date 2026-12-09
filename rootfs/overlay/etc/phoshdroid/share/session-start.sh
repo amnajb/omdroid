@@ -84,4 +84,13 @@ case "${OMARCHY_SHARE:-}" in
     *) remove_bookmark ;;
 esac
 
+# Keep omdroid-share on PATH for Trigger > Share and terminal use (skipped during scratch dry runs
+# that do not create /usr/local/bin).
+share_bin="${root}/etc/phoshdroid/share/omdroid-share"
+local_bin="${root}/usr/local/bin"
+if [ -f "$share_bin" ] && [ -d "$local_bin" ]; then
+    chmod 755 "$share_bin" 2> /dev/null || true
+    ln -sfn "/etc/phoshdroid/share/omdroid-share" "$local_bin/omdroid-share" 2> /dev/null || true
+fi
+
 exit 0

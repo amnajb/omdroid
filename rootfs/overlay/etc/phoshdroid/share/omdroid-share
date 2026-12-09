@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""omdroid-share — move files and clipboard images cleanly between Omdroid and Android.
+
+Works purely from the guest side over the shared storage bind mount (~/Phone -> /sdcard)
+and the Wayland clipboard (wl-copy / wl-paste), with full UTF-8/Unicode filename fidelity,
+atomic proot-safe copies (never hardlinks), optional SHA-256 verification, and clear error
+messages whenever Android storage access is denied or revoked.
+
+Subcommands:
+  omdroid-share status                  Show ~/Phone storage availability (JSON with --json)
+  omdroid-share export <path...>        Copy file(s) or folder(s) to ~/Phone/Download/Omdroid/
+  omdroid-share import [path...]        Copy from ~/Phone/... to ~/Downloads/From-Android/
+                                        (with no args, opens a file picker on ~/Phone)
+  omdroid-share file                    Pick a guest file and export it to ~/Phone/Download/Omdroid/
+  omdroid-share clipboard [--save]      Export guest clipboard image to ~/Phone/Pictures/Omdroid/
+                                        (or save text with --save)
+  omdroid-share image-in [path]         Copy an Android image (or latest screenshot/download)
+                                        into the guest Wayland clipboard as image/png
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+import unicodedata
+
+HOME = Path(os.environ.get("HOME", "/home/omarchy"))
+PHONE = Path(os.environ.get("OMDROID_PHONE_DIR", str(HOME / "Phone")))
+EXPORT_DIR = Path(os.environ.get("OMDROID_SHARE_EXPORT_DIR", str(PHONE / "Download" / "Omdroid")))
+IMAGE_EXPORT_DIR = Path(os.environ.get("OMDROID_SHARE_IMAGE_DIR", str(PHONE / "Pictures" / "Omdroid")))
+IMPORT_DIR = Path(os.environ.get("OMDROID_SHARE_IMPORT_DIR", str(HOME / "Downloads" / "From-Android")))
+BRIDGE = os.environ.get(
+    "OMDROID_ANDROID_CONTROL",
+    "/etc/phoshdroid/omamobile/plugins/omdroid.android/android-control.py",
+)
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+MAX_IMAGE_BYTES = int(os.environ.get("OMDROID_SHARE_IMAGE_MAX", str(16 * 1024 * 1024)))
+
+
+def notify(title, body, urgency="normal"):
+    if shutil.which("omarchy-notification-send"):
+        subprocess.run(
+            ["omarchy-notification-send", "--app-name", "Omdroid Share", "-u", urgency, title, body],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+    elif shutil.which("notify-send"):
+        subprocess.run(
+            ["notify-send", "-a", "Omdroid Share", "-u", urgency, "--", title, body],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+    else:
+        print(f"{title}: {body}", file=sys.stderr)
+
+
+def open_android_settings():
+    if os.path.isfile(BRIDGE):
+        subprocess.run([sys.executable, BRIDGE, "settings"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def storage_state():
+    """Check whether ~/Phone is mounted, readable and writable."""
+    if not PHONE.exists():
+        return {
+            "available": False,
+            "reason": "missing",
+            "message": f"{PHONE} is not mounted. Enable Shared Storage in Omdroid Settings and restart the session.",
+        }
+    try:
+        entries = list(PHONE.iterdir())
+    except PermissionError:
+        return {
+            "available": False,
+            "reason": "permission_denied",
+            "message": "Android storage permission was denied or revoked. Re-enable Files access for Omdroid in Android Settings.",
+        }
+    except OSError as exc:
+        return {
+            "available": False,
+            "reason": "io_error",
+            "message": f"Cannot read {PHONE}: {exc}",
+        }
+    # Check write access inside an app-owned subfolder without disturbing user files.
+    writable = False
+    try:
+        EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+        probe = EXPORT_DIR / f".omdroid-probe-{os.getpid()}"
+        probe.write_bytes(b"")
+        probe.unlink()
+        writable = True
+    except OSError:
+        writable = False
+    if not writable and not entries:
+        return {
+            "available": False,
+            "reason": "ungranted",
+            "message": "Android storage access is not granted (~/Phone is empty and not writable). Grant Files permission in Omdroid Settings or Android App Info.",
+        }
+    return {
+        "available": True,
+        "readable": True,
+        "writable": writable,
+        "phone": str(PHONE),
+        "export_dir": str(EXPORT_DIR),
+        "image_dir": str(IMAGE_EXPORT_DIR),
+        "import_dir": str(IMPORT_DIR),
+        "entries": len(entries),
+    }
+
+
+def require_storage(need_write=True, open_settings=False):
+    st = storage_state()
+    if not st["available"] or (need_write and not st.get("writable")):
+        msg = st.get("message") or (
+            "~/Phone is read-only; grant All Files access to Omdroid in Android Settings."
+        )
+        notify("Shared storage unavailable", msg, urgency="normal")
+        print(f"omdroid-share: {msg}", file=sys.stderr)
+        if open_settings:
+            open_android_settings()
+        return None
+    return st
+
+
+def safe_unicode_name(name):
+    """Preserve Unicode filenames (NFC) while stripping path separators and NULs."""
+    cleaned = unicodedata.normalize("NFC", name).replace("\x00", "").replace("/", "_")
+    return cleaned if cleaned not in ("", ".", "..") else "shared-file"
+
+
+def unique_dest(directory, name):
+    """Pick a collision-free path inside directory, preserving stem and suffix."""
+    base = safe_unicode_name(name)
+    candidate = directory / base
+    if not candidate.exists():
+        return candidate
+    p = Path(base)
+    stem, suffix = p.stem, p.suffix
+    idx = 2
+    while True:
+        candidate = directory / f"{stem} ({idx}){suffix}"
+        if not candidate.exists():
+            return candidate
+        idx += 1
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def copy_file_atomic(src, dst_dir, verify=False):
+    """Copy one file without hardlinks (proot-safe), preserving Unicode filename."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = unique_dest(dst_dir, src.name)
+    tmp = dst_dir / f".{dst.name}.tmp.{os.getpid()}"
+    try:
+        with open(src, "rb") as fin, open(tmp, "wb") as fout:
+            shutil.copyfileobj(fin, fout, length=262144)
+        shutil.copystat(src, tmp, follow_symlinks=True)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    if verify:
+        if sha256_file(src) != sha256_file(dst):
+            raise IOError(f"checksum mismatch after copying {src.name}")
+    return dst
+
+
+def copy_path(src, dst_dir, verify=False):
+    src = Path(src)
+    if not src.exists():
+        raise FileNotFoundError(str(src))
+    if src.is_dir():
+        target_root = unique_dest(dst_dir, src.name)
+        target_root.mkdir(parents=True, exist_ok=True)
+        copied = []
+        for root, dirs, files in os.walk(src):
+            rel = Path(root).relative_to(src)
+            cur_dst = target_root / rel
+            cur_dst.mkdir(parents=True, exist_ok=True)
+            for fname in files:
+                copied.append(copy_file_atomic(Path(root) / fname, cur_dst, verify=verify))
+        return target_root, copied
+    dst = copy_file_atomic(src, dst_dir, verify=verify)
+    return dst, [dst]
+
+
+def pick_file(start_dir, title):
+    if shutil.which("omarchy-menu-file"):
+        proc = subprocess.run(["omarchy-menu-file", title, str(start_dir)],
+                              capture_output=True, text=True, check=False)
+        chosen = proc.stdout.strip()
+        if proc.returncode == 0 and chosen:
+            return Path(chosen)
+    return None
+
+
+def cmd_status(args):
+    st = storage_state()
+    if args.json:
+        print(json.dumps(st, ensure_ascii=False, indent=2))
+    elif st["available"]:
+        mode = "read/write" if st["writable"] else "read-only"
+        print(f"Phone storage: {st['phone']} ({mode}, {st['entries']} entries)")
+        print(f"Export dir:    {st['export_dir']}")
+        print(f"Image dir:     {st['image_dir']}")
+        print(f"Import dir:    {st['import_dir']}")
+    else:
+        print(f"Phone storage unavailable ({st['reason']}): {st['message']}")
+    return 0 if st["available"] else 1
+
+
+def cmd_export(args):
+    if not require_storage(need_write=True, open_settings=args.open_settings):
+        return 1
+    paths = [Path(p) for p in args.paths]
+    if not paths:
+        chosen = pick_file(HOME, "Export to Android (~/Phone)")
+        if not chosen:
+            return 0
+        paths = [chosen]
+    results = []
+    for src in paths:
+        try:
+            dst, _ = copy_path(src, EXPORT_DIR, verify=args.verify)
+            results.append(dst)
+        except OSError as exc:
+            notify("Export failed", f"{src.name}: {exc}")
+            print(f"omdroid-share: export failed for {src}: {exc}", file=sys.stderr)
+            return 1
+    summary = results[0].name if len(results) == 1 else f"{len(results)} items"
+    notify("Exported to Android", f"{summary} -> Phone/Download/Omdroid", urgency="low")
+    for dst in results:
+        print(dst)
+    return 0
+
+
+def cmd_import(args):
+    if not require_storage(need_write=False, open_settings=args.open_settings):
+        return 1
+    paths = [Path(p) for p in args.paths]
+    if not paths:
+        start = PHONE / "Download" if (PHONE / "Download").is_dir() else PHONE
+        chosen = pick_file(start, "Import from Android (~/Phone)")
+        if not chosen:
+            return 0
+        paths = [chosen]
+    results = []
+    for src in paths:
+        try:
+            dst, _ = copy_path(src, IMPORT_DIR, verify=args.verify)
+            results.append(dst)
+        except OSError as exc:
+            notify("Import failed", f"{src.name}: {exc}")
+            print(f"omdroid-share: import failed for {src}: {exc}", file=sys.stderr)
+            return 1
+    summary = results[0].name if len(results) == 1 else f"{len(results)} items"
+    notify("Imported from Android", f"{summary} -> ~/Downloads/From-Android", urgency="low")
+    for dst in results:
+        print(dst)
+    return 0
+
+
+def wayland_env():
+    env = dict(os.environ)
+    runtime = env.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.isdir(runtime):
+        for entry in sorted(os.listdir(runtime), reverse=True):
+            if entry.startswith("wayland-") and not entry.endswith(".lock"):
+                env["WAYLAND_DISPLAY"] = entry
+                break
+    return env
+
+
+def clipboard_types(env):
+    if not shutil.which("wl-paste"):
+        return []
+    proc = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, env=env, check=False)
+    if proc.returncode != 0:
+        return []
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def convert_to_png_bytes(path):
+    raw = path.read_bytes()
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError(f"image exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit")
+    if raw.startswith(PNG_MAGIC):
+        return raw
+    if shutil.which("magick"):
+        proc = subprocess.run(["magick", str(path), "png:-"], capture_output=True, check=False)
+        if proc.returncode == 0 and proc.stdout.startswith(PNG_MAGIC):
+            return proc.stdout
+    if shutil.which("ffmpeg"):
+        proc = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+            capture_output=True, check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.startswith(PNG_MAGIC):
+            return proc.stdout
+    raise ValueError(f"cannot convert {path.suffix or 'image'} to PNG (install imagemagick or ffmpeg)")
+
+
+def cmd_clipboard(args):
+    env = wayland_env()
+    types = clipboard_types(env)
+    if not types:
+        notify("Clipboard empty", "Nothing is currently on the guest clipboard.")
+        return 1
+    img_type = next((t for t in ("image/png", "image/jpeg", "image/webp") if t in types), None)
+    if img_type:
+        if not require_storage(need_write=True, open_settings=args.open_settings):
+            return 1
+        proc = subprocess.run(["wl-paste", "--type", img_type], capture_output=True, env=env, check=False)
+        if proc.returncode != 0 or not proc.stdout:
+            notify("Clipboard export failed", f"Could not read {img_type} from clipboard.")
+            return 1
+        if len(proc.stdout) > MAX_IMAGE_BYTES:
+            notify("Clipboard image too large", f"Image exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit.")
+            return 1
+        ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}[img_type]
+        IMAGE_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        dst = unique_dest(IMAGE_EXPORT_DIR, f"clipboard-{stamp}{ext}")
+        tmp = IMAGE_EXPORT_DIR / f".{dst.name}.tmp.{os.getpid()}"
+        try:
+            tmp.write_bytes(proc.stdout)
+            os.replace(tmp, dst)
+        finally:
+            tmp.unlink(missing_ok=True)
+        notify("Clipboard image saved to Android", f"Phone/Pictures/Omdroid/{dst.name}", urgency="low")
+        print(dst)
+        return 0
+
+    if args.save:
+        if not require_storage(need_write=True, open_settings=args.open_settings):
+            return 1
+        proc = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, env=env, check=False)
+        if proc.returncode != 0:
+            return 1
+        EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        dst = unique_dest(EXPORT_DIR, f"clipboard-{stamp}.txt")
+        tmp = EXPORT_DIR / f".{dst.name}.tmp.{os.getpid()}"
+        try:
+            tmp.write_bytes(proc.stdout)
+            os.replace(tmp, dst)
+        finally:
+            tmp.unlink(missing_ok=True)
+        notify("Clipboard text saved to Android", f"Phone/Download/Omdroid/{dst.name}", urgency="low")
+        print(dst)
+        return 0
+
+    notify(
+        "Clipboard text already synced",
+        "Text clipboard syncs automatically with Android. Copy an image to export it to Android Pictures, or run: omdroid-share clipboard --save.",
+        urgency="low",
+    )
+    return 0
+
+
+def latest_android_image():
+    candidates = []
+    search_dirs = [
+        PHONE / "Pictures" / "Screenshots",
+        PHONE / "DCIM" / "Screenshots",
+        IMAGE_EXPORT_DIR,
+        PHONE / "Download",
+        PHONE / "Pictures",
+    ]
+    for directory in search_dirs:
+        if not directory.is_dir():
+            continue
+        try:
+            for entry in directory.iterdir():
+                if entry.is_file() and entry.suffix.lower() in IMAGE_EXTS:
+                    try:
+                        candidates.append((entry.stat().st_mtime, entry))
+                    except OSError:
+                        pass
+        except OSError:
+            continue
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return candidates[0][1]
+
+
+def cmd_image_in(args):
+    if not shutil.which("wl-copy"):
+        notify("wl-copy missing", "Install wl-clipboard to copy Android images to the guest clipboard.")
+        return 1
+    if args.path:
+        src = Path(args.path)
+        if not src.is_file():
+            notify("Image not found", str(src))
+            return 1
+    else:
+        if not require_storage(need_write=False, open_settings=args.open_settings):
+            return 1
+        src = latest_android_image()
+        if not src:
+            notify("No Android image found", "Take a screenshot or download an image on Android first.")
+            return 1
+    try:
+        png = convert_to_png_bytes(src)
+    except (OSError, ValueError) as exc:
+        notify("Image paste failed", f"{src.name}: {exc}")
+        print(f"omdroid-share: {exc}", file=sys.stderr)
+        return 1
+    env = wayland_env()
+    proc = subprocess.Popen(
+        ["wl-copy", "--type", "image/png"],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+    )
+    assert proc.stdin is not None
+    proc.stdin.write(png)
+    proc.stdin.close()
+    notify("Android image ready to paste", f"Copied {src.name} to guest clipboard (Ctrl+V)", urgency="low")
+    print(src)
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Share files and clipboard images between Omdroid and Android.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_st = sub.add_parser("status", help="Check ~/Phone shared storage status")
+    p_st.add_argument("--json", action="store_true")
+
+    p_ex = sub.add_parser("export", aliases=["file"], help="Export guest file(s)/folder(s) to Android")
+    p_ex.add_argument("paths", nargs="*")
+    p_ex.add_argument("--verify", action="store_true", help="Verify SHA-256 checksum after copy")
+    p_ex.add_argument("--open-settings", action="store_true")
+
+    p_im = sub.add_parser("import", help="Import file(s)/folder(s) from Android ~/Phone")
+    p_im.add_argument("paths", nargs="*")
+    p_im.add_argument("--verify", action="store_true", help="Verify SHA-256 checksum after copy")
+    p_im.add_argument("--open-settings", action="store_true")
+
+    p_cb = sub.add_parser("clipboard", help="Export guest clipboard image (or text with --save) to Android")
+    p_cb.add_argument("--save", action="store_true")
+    p_cb.add_argument("--open-settings", action="store_true")
+
+    p_in = sub.add_parser("image-in", help="Copy an Android image (or latest screenshot) into the guest clipboard")
+    p_in.add_argument("path", nargs="?")
+    p_in.add_argument("--open-settings", action="store_true")
+
+    args = ap.parse_args(argv)
+    if args.cmd == "status":
+        return cmd_status(args)
+    if args.cmd in ("export", "file"):
+        return cmd_export(args)
+    if args.cmd == "import":
+        return cmd_import(args)
+    if args.cmd == "clipboard":
+        return cmd_clipboard(args)
+    if args.cmd == "image-in":
+        return cmd_image_in(args)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

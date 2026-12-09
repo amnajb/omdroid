@@ -111,6 +111,24 @@ ENTRIES = [
     )),
     ("trigger.capture.screenrecord.webcam", hidden("With desktop + microphone audio + webcam")),
 
+    # --- Trigger > Share (Android ~/Phone + clipboard image handoff, no localsend) ----
+    ("trigger.share.clipboard", row(
+        "\U000f014c", "Share Clipboard to Android", "omdroid-share clipboard",
+        "Saves a copied guest image to Android Pictures/Omdroid (text already syncs live)",
+    )),
+    ("trigger.share.file", row(
+        "\U000f0214", "Export File to Android (~/Phone)", "omdroid-share file",
+        "Copies a guest file to Phone/Download/Omdroid with Unicode filename fidelity",
+    )),
+    ("trigger.share.folder", row(
+        "\U000f02e9", "Paste Android Image to Clipboard", "omdroid-share image-in",
+        "Loads the latest Android screenshot or photo onto the guest clipboard (Ctrl+V)",
+    )),
+    ("trigger.share.receive", row(
+        "\U000f01da", "Import File from Android (~/Phone)", "omdroid-share import",
+        "Picks a file from ~/Phone and copies it into ~/Downloads/From-Android",
+    )),
+
     # --- Trigger > Hardware (PC/laptop toggles -> real Android settings) --------------
     ("trigger.hardware.laptop-display-on", android_row(
         "\U000f0379", "Display Settings (Android)", "display",

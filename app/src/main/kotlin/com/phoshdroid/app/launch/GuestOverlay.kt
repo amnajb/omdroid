@@ -258,6 +258,7 @@ object GuestOverlay {
             path == "etc/phoshdroid/bin/omdroid-ime-type" ||
             path == "etc/phoshdroid/ai/bin/llama-server" ||
             path == "etc/phoshdroid/audio/omdroid-cliamp" ||
+            path == "etc/phoshdroid/share/omdroid-share" ||
             isDirectChildOf(path, "etc/phoshdroid/complete/bin/") ||
             isDirectChildOf(path, "etc/phoshdroid/gaming/bin/")
 
