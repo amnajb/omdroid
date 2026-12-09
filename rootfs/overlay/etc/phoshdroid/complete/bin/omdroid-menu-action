@@ -1,0 +1,66 @@
+#!/bin/bash
+# omdroid-menu-action — honest desktop menu actions for Omdroid under Android proot.
+#
+#   omdroid-menu-action android <page> [title] [body]
+#       Open the matching Android settings page through the host mailbox
+#       (/tmp/omdroid-android/requests), with an optional toast or a clean
+#       fallback notice if the bridge is unavailable.
+#   omdroid-menu-action explain <title> <body>
+#       Show a clear explanation for an upstream Linux-host feature that does not
+#       apply inside unrooted Android proot.
+#   omdroid-menu-action run-or-explain <binary> <title> <body> -- <cmd...>
+#       Exec <cmd...> when <binary> is installed, otherwise show the explanation.
+set -u
+
+BRIDGE=${OMDROID_ANDROID_CONTROL:-/etc/phoshdroid/omamobile/plugins/omdroid.android/android-control.py}
+
+notify() {
+    local title="$1" body="$2" urgency="${3:-normal}"
+    if command -v omarchy-notification-send >/dev/null 2>&1; then
+        omarchy-notification-send --app-name Omdroid -u "$urgency" "$title" "$body" >/dev/null 2>&1 || true
+    elif command -v notify-send >/dev/null 2>&1; then
+        notify-send -a Omdroid -u "$urgency" -- "$title" "$body" >/dev/null 2>&1 || true
+    else
+        printf '%s: %s\n' "$title" "$body" >&2
+    fi
+}
+
+cmd=${1:-}
+shift || true
+
+case "$cmd" in
+    android)
+        page=${1:-settings}
+        title=${2:-}
+        body=${3:-}
+        if [ -f "$BRIDGE" ] && python3 "$BRIDGE" "$page" 2>/dev/null; then
+            [ -n "$title" ] && [ -n "$body" ] && notify "$title" "$body" low
+            exit 0
+        fi
+        notify "${title:-Android settings}" \
+            "${body:-Open this setting in Android; the Omdroid Android bridge is not running.}"
+        exit 1
+        ;;
+    explain)
+        title=${1:-Omdroid}
+        body=${2:-This desktop feature is managed by Android or unavailable under proot.}
+        notify "$title" "$body" normal
+        exit 0
+        ;;
+    run-or-explain)
+        bin=${1:-}
+        title=${2:-Omdroid}
+        body=${3:-Required tool is not installed in this Omdroid image.}
+        shift 3 || { notify "$title" "$body" normal; exit 1; }
+        [ "${1:-}" = "--" ] && shift
+        if [ -n "$bin" ] && command -v "$bin" >/dev/null 2>&1 && [ $# -gt 0 ]; then
+            exec "$@"
+        fi
+        notify "$title" "$body" normal
+        exit 0
+        ;;
+    *)
+        echo "usage: omdroid-menu-action android|explain|run-or-explain ..." >&2
+        exit 2
+        ;;
+esac

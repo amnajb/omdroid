@@ -497,13 +497,13 @@ Item {
   // A Wi-Fi hotspot through NetworkManager. Long-press opens the Wi-Fi panel.
   QtObject {
     id: hotspot
-    readonly property bool available: wifi.backendAvailable && !!wifi.device && root.probedHas("hotspot")
-    readonly property bool enabled: available && root.probedOn("hotspot", "hotspot")
+    readonly property bool available: android.hosted || (wifi.backendAvailable && !!wifi.device && root.probedHas("hotspot"))
+    readonly property bool enabled: !android.hosted && available && root.probedOn("hotspot", "hotspot")
     readonly property string icon: "󰀂"
-    readonly property string status: !available ? "No Wi-Fi radio" : enabled ? "On" : "Off"
+    readonly property string status: android.hosted ? "Android settings" : !available ? "No Wi-Fi radio" : enabled ? "On" : "Off"
     readonly property bool longPress: true
-    function toggle() { if (available) root.runTileAction("hotspot", !enabled) }
-    function openDetails() { root.openWifiPanel() }
+    function toggle() { if (android.hosted) root.openAndroid("wifi"); else if (available) root.runTileAction("hotspot", !enabled) }
+    function openDetails() { if (android.hosted) root.openAndroid("wifi"); else root.openWifiPanel() }
   }
 
   // Battery saver: power-profiles-daemon's power-saver profile.
@@ -539,11 +539,11 @@ Item {
   // Night light through Omarchy's hyprsunset toggle.
   QtObject {
     id: nightLight
-    readonly property bool available: root.probedHas("nightlight")
-    readonly property bool enabled: available && root.probedOn("night-light", "nightlight")
+    readonly property bool available: android.hosted || root.probedHas("nightlight")
+    readonly property bool enabled: !android.hosted && available && root.probedOn("night-light", "nightlight")
     readonly property string icon: "󰌵"
-    readonly property string status: !available ? "No hyprsunset" : enabled ? "On" : "Off"
-    function toggle() { if (available) root.runTileAction("night-light", !enabled) }
+    readonly property string status: android.hosted ? "Android display" : !available ? "No hyprsunset" : enabled ? "On" : "Off"
+    function toggle() { if (android.hosted) root.openAndroid("display"); else if (available) root.runTileAction("night-light", !enabled) }
   }
 
   // Stay awake: Omarchy's idle indicator, which keeps the screen on and
@@ -1198,18 +1198,21 @@ Item {
   QtObject {
     id: location
 
-    property bool available: false
+    property bool nativeAvailable: false
+    readonly property bool available: android.hosted || nativeAvailable
     property bool enabled: false
     property bool running: false
     readonly property string icon: enabled ? "󰍎" : "󰍐"
-    readonly property string status: !available ? "No GNSS" : !enabled ? "Off" : running ? "In use" : "On"
+    readonly property string status: android.hosted ? "Android settings" : !nativeAvailable ? "No GNSS" : !enabled ? "Off" : running ? "In use" : "On"
 
     function refresh() {
+      if (android.hosted) return
       if (!locationRead.running) locationRead.running = true
     }
 
     function toggle() {
-      if (!available || locationWrite.running) return
+      if (android.hosted) { root.openAndroid("settings"); return }
+      if (!nativeAvailable || locationWrite.running) return
       locationWrite.command = ["omamobile-gnss", enabled ? "off" : "on"]
       enabled = !enabled
       locationWrite.running = true
@@ -1224,12 +1227,12 @@ Item {
       onStreamFinished: {
         var info = null
         try { info = JSON.parse(String(text || "").trim()) } catch (error) {}
-        location.available = !!info && info.installed === true
+        location.nativeAvailable = !!info && info.installed === true
         location.enabled = !!info && info.location === "on"
         location.running = !!info && info.running === "yes"
       }
     }
-    onExited: function(exitCode) { if (exitCode !== 0) location.available = false }
+    onExited: function(exitCode) { if (exitCode !== 0) location.nativeAvailable = false }
   }
 
   Process {
@@ -1243,17 +1246,20 @@ Item {
   QtObject {
     id: nfc
 
-    property bool available: false
+    property bool nativeAvailable: false
+    readonly property bool available: android.hosted || nativeAvailable
     property bool enabled: false
     readonly property string icon: "󰎖"
-    readonly property string status: !available ? "No NFC" : enabled ? "On" : "Off"
+    readonly property string status: android.hosted ? "Android settings" : !nativeAvailable ? "No NFC" : enabled ? "On" : "Off"
 
     function refresh() {
+      if (android.hosted) return
       if (!nfcRead.running) nfcRead.running = true
     }
 
     function toggle() {
-      if (!available || nfcWrite.running) return
+      if (android.hosted) { root.openAndroid("settings"); return }
+      if (!nativeAvailable || nfcWrite.running) return
       nfcWrite.command = ["rfkill", enabled ? "block" : "unblock", "nfc"]
       enabled = !enabled
       nfcWrite.running = true
@@ -1267,11 +1273,11 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         var lines = String(text || "").trim().split("\n").filter(function(line) { return /^nfc\s/.test(line) })
-        nfc.available = lines.length > 0
+        nfc.nativeAvailable = lines.length > 0
         nfc.enabled = lines.length > 0 && lines.every(function(line) { return /\sunblocked$/.test(line) })
       }
     }
-    onExited: function(exitCode) { if (exitCode !== 0) nfc.available = false }
+    onExited: function(exitCode) { if (exitCode !== 0) nfc.nativeAvailable = false }
   }
 
   Process {
@@ -1285,19 +1291,23 @@ Item {
   QtObject {
     id: fingerprint
 
-    property bool available: false
+    property bool nativeAvailable: false
+    readonly property bool available: android.hosted || nativeAvailable
     property int count: 0
-    readonly property bool enabled: available && count > 0
+    readonly property bool enabled: nativeAvailable && count > 0
     readonly property string icon: "󰈷"
-    readonly property string status: !available ? "No sensor"
+    readonly property string status: android.hosted ? "Android settings"
+      : !nativeAvailable ? "No sensor"
       : count === 0 ? "Set up" : count === 1 ? "1 added" : count + " added"
 
     function refresh() {
+      if (android.hosted) return
       if (!fingerprintRead.running) fingerprintRead.running = true
     }
 
     function toggle() {
-      if (!available) return
+      if (android.hosted) { root.openAndroid("settings"); return }
+      if (!nativeAvailable) return
       root.dismiss()
       // Through the CLI, like the launcher's switcher: a plugin may only
       // summon panels it owns.
@@ -1313,13 +1323,13 @@ Item {
         try {
           var ev = JSON.parse(line)
           if (ev && ev.event === "fingers") {
-            fingerprint.available = true
+            fingerprint.nativeAvailable = true
             fingerprint.count = Array.isArray(ev.fingers) ? ev.fingers.length : 0
           }
         } catch (error) {}
       }
     }
-    onExited: function(exitCode) { if (exitCode !== 0) fingerprint.available = false }
+    onExited: function(exitCode) { if (exitCode !== 0) fingerprint.nativeAvailable = false }
   }
 
   // The on-screen keyboard (squeekboard, sm.puri.OSK0 on the session bus):
@@ -1331,9 +1341,10 @@ Item {
     property bool available: false
     property bool enabled: false
     readonly property string icon: "󰌌"
-    readonly property string status: !available ? "No keyboard" : enabled ? "Shown" : "Hidden"
+    readonly property string status: android.hosted ? "Android IME" : !available ? "No keyboard" : enabled ? "Shown" : "Hidden"
 
     function refresh() {
+      if (android.hosted) return
       if (!keyboardRead.running) keyboardRead.running = true
     }
 
@@ -1368,17 +1379,20 @@ Item {
   QtObject {
     id: torch
 
-    property bool available: false
+    property bool nativeAvailable: false
+    readonly property bool available: android.hosted || nativeAvailable
     property bool enabled: false
     readonly property string icon: "󰉄"
-    readonly property string status: !available ? "No flash LED" : enabled ? "On" : "Off"
+    readonly property string status: android.hosted ? "Android settings" : !nativeAvailable ? "No flash LED" : enabled ? "On" : "Off"
 
     function refresh() {
+      if (android.hosted) return
       if (!torchRead.running) torchRead.running = true
     }
 
     function toggle() {
-      if (!available || torchWrite.running) return
+      if (android.hosted) { root.openAndroid("settings"); return }
+      if (!nativeAvailable || torchWrite.running) return
       torchWrite.command = ["brightnessctl", "--device=white:torch", "--quiet", "set", enabled ? "0" : "100%"]
       torchWrite.running = true
     }
@@ -1393,11 +1407,11 @@ Item {
         // device,class,current,percent%,max
         var parts = String(text || "").trim().split(",")
         var current = parts.length >= 3 ? parseInt(parts[2], 10) : NaN
-        torch.available = isFinite(current)
+        torch.nativeAvailable = isFinite(current)
         torch.enabled = isFinite(current) && current > 0
       }
     }
-    onExited: function(exitCode) { if (exitCode !== 0) torch.available = false }
+    onExited: function(exitCode) { if (exitCode !== 0) torch.nativeAvailable = false }
   }
 
   Process {

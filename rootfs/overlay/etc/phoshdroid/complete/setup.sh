@@ -113,8 +113,10 @@ fi
 
 # --- the System menu -------------------------------------------------------------
 if [ "$menu" != 0 ]; then
+    [ -f "$D/bin/omdroid-menu-action" ] && link_ours omdroid-menu-action "$D/bin/omdroid-menu-action"
     python3 "$D/omdroid-menu-ext.py" apply 2>&1 | tee -a "$LOG" || setup_failed=1
 else
+    [ "$(readlink "$BIN/omdroid-menu-action" 2> /dev/null)" = "$D/bin/omdroid-menu-action" ] && { rm -f "$BIN/omdroid-menu-action" || setup_failed=1; }
     python3 "$D/omdroid-menu-ext.py" remove 2>&1 | tee -a "$LOG" || setup_failed=1
 fi
 
