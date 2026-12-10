@@ -110,6 +110,18 @@ ENTRIES = [
         "\U000f0147", "Clipboard History", "omdroid-cliphist pick",
         "Search and re-copy recent guest and Android clipboard text or images",
     )),
+    ("trigger.reminder.set", row(
+        "\U000f088c", "Set Reminder", "omdroid-reminder -i",
+        "Schedule a notification reminder without systemd",
+    )),
+    ("trigger.reminder.show", row(
+        "\U000f088c", "Show Reminders", "omdroid-reminder show",
+        "Show pending Omdroid reminders",
+    )),
+    ("trigger.reminder.clear", row(
+        "\U000f088c", "Clear Reminders", "omdroid-reminder clear",
+        "Cancel all pending reminders",
+    )),
 
     # --- Trigger > Capture (keep screenshot/screenrecord/text/qr intact) --------------
     ("trigger.capture.color", run_or_explain_row(

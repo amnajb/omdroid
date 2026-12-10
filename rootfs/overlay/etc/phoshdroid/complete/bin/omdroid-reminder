@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+"""Systemd-free reminder manager for Omdroid (drop-in for omarchy-reminder).
+
+Stock omarchy-reminder schedules user timers with `systemd-run --user`, which does
+not exist under Android proot. This replacement keeps pending reminders in
+~/.local/state/omdroid/reminders.json and spawns a single sleeping waiter only while
+at least one reminder is pending. The waiter sleeps until the exact next due epoch
+(zero polling) and exits as soon as the queue drains.
+
+Usage:
+    omdroid-reminder <minutes|Ns|Nm|Nh> [message...]
+    omdroid-reminder -i | --interactive
+    omdroid-reminder show [-j | --json]
+    omdroid-reminder cancel <id_or_index>
+    omdroid-reminder clear
+"""
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+SCHEMA_VERSION = 1
+GLYPH = "\U000f088c"  # 󰢌
+DURATION_RE = re.compile(r"^([0-9]+)\s*([smhSMH]?)$")
+
+
+def state_dir():
+    base = os.environ.get("XDG_STATE_HOME")
+    if base:
+        return Path(base) / "omdroid"
+    return Path.home() / ".local" / "state" / "omdroid"
+
+
+def reminders_file():
+    override = os.environ.get("OMDROID_REMINDERS_FILE")
+    if override:
+        return Path(override)
+    return state_dir() / "reminders.json"
+
+
+def pid_file():
+    return reminders_file().parent / "reminder-waiter.pid"
+
+
+def lock_file():
+    return reminders_file().parent / ".reminders.lock"
+
+
+def _ensure_state_dir():
+    d = reminders_file().parent
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+
+
+def notify(title, body="", urgency="normal"):
+    if shutil.which("omarchy-notification-send"):
+        cmd = ["omarchy-notification-send", "-g", GLYPH, "-u", urgency, title]
+        if body:
+            cmd.append(body)
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    elif shutil.which("notify-send"):
+        cmd = ["notify-send", "-a", "Reminder", "-u", urgency, "--", title]
+        if body:
+            cmd.append(body)
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def refresh_indicator():
+    if shutil.which("omarchy-shell"):
+        subprocess.run(
+            ["omarchy-shell", "-q", "omarchy.indicators", "refresh"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+
+
+def parse_duration_seconds(token):
+    m = DURATION_RE.match(str(token or "").strip())
+    if not m:
+        return None, None
+    val = int(m.group(1))
+    unit = (m.group(2) or "m").lower()
+    if val <= 0:
+        return None, None
+    if unit == "s":
+        return val, max(1, (val + 59) // 60)
+    if unit == "h":
+        return val * 3600, val * 60
+    return val * 60, val
+
+
+def format_remaining(seconds):
+    seconds = max(0, int(seconds))
+    hours = seconds // 3600
+    minutes = (seconds % 3600) // 60
+    rem = seconds % 60
+    if hours > 0 and minutes > 0:
+        return f"{hours}h {minutes}m"
+    if hours > 0:
+        return f"{hours}h"
+    if minutes > 0 and rem > 0:
+        return f"{minutes}m {rem}s"
+    if minutes > 0:
+        return f"{minutes}m"
+    return f"{rem}s"
+
+
+def _read_unlocked(path):
+    if not path.is_file():
+        return {"version": SCHEMA_VERSION, "reminders": []}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"version": SCHEMA_VERSION, "reminders": []}
+    if not isinstance(raw, dict) or not isinstance(raw.get("reminders"), list):
+        return {"version": SCHEMA_VERSION, "reminders": []}
+    items = [r for r in raw["reminders"] if isinstance(r, dict) and r.get("unit") and r.get("at")]
+    return {"version": SCHEMA_VERSION, "reminders": items}
+
+
+def _write_unlocked(path, data):
+    fd, tmp_name = tempfile.mkstemp(prefix=".reminders-", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def locked_update(mutator):
+    _ensure_state_dir()
+    path = reminders_file()
+    with open(lock_file(), "a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            data = _read_unlocked(path)
+            result = mutator(data)
+            data["reminders"].sort(key=lambda r: float(r.get("at", 0)))
+            _write_unlocked(path, data)
+            return result
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def read_waiter_pid():
+    pf = pid_file()
+    if not pf.is_file():
+        return None
+    try:
+        pid = int(pf.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+        return pid
+    except OSError:
+        return None
+
+
+def wake_or_start_waiter():
+    pid = read_waiter_pid()
+    if pid is not None:
+        try:
+            os.kill(pid, signal.SIGUSR1)
+            return pid
+        except OSError:
+            pass
+    env = dict(os.environ)
+    proc = subprocess.Popen(
+        [sys.executable, os.path.realpath(__file__), "_waiter"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        env=env,
+    )
+    return proc.pid
+
+
+def stop_waiter():
+    pid = read_waiter_pid()
+    if pid is not None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    try:
+        pid_file().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def fire_due_reminders(now=None):
+    if now is None:
+        now = time.time()
+    due = []
+
+    def mutate(data):
+        keep = []
+        for item in data["reminders"]:
+            if float(item.get("at", 0)) <= now:
+                due.append(item)
+            else:
+                keep.append(item)
+        data["reminders"] = keep
+        return keep
+
+    remaining = locked_update(mutate)
+    for item in due:
+        body = item.get("message") or item.get("label") or "Time is up"
+        notify("Reminder", body, urgency="critical")
+    if due:
+        refresh_indicator()
+    return due, remaining
+
+
+def run_waiter():
+    _ensure_state_dir()
+    pf = pid_file()
+    # Exclusive lock on pid file guarantees only one waiter per state dir.
+    lock_fd = open(reminders_file().parent / ".waiter.lock", "a+")
+    try:
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0
+
+    woken = [False]
+    stopping = [False]
+
+    def on_usr1(_signum, _frame):
+        woken[0] = True
+
+    def on_term(_signum, _frame):
+        stopping[0] = True
+
+    signal.signal(signal.SIGUSR1, on_usr1)
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+
+    try:
+        pf.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        while not stopping[0]:
+            woken[0] = False
+            now = time.time()
+            _, remaining = fire_due_reminders(now=now)
+            if not remaining:
+                break
+            next_at = float(remaining[0]["at"])
+            delay = max(0.05, next_at - time.time())
+            # Sleep in a single signal-interruptible call (zero polling wakeups).
+            try:
+                time.sleep(min(delay, 3600.0))
+            except InterruptedError:
+                pass
+    finally:
+        try:
+            if pf.is_file() and pf.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pf.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+            lock_fd.close()
+        except OSError:
+            pass
+    return 0
+
+
+def active_reminders(now=None):
+    if now is None:
+        now = time.time()
+    data = _read_unlocked(reminders_file())
+    out = []
+    for item in sorted(data["reminders"], key=lambda r: float(r.get("at", 0))):
+        at = float(item.get("at", 0))
+        if at > now:
+            out.append(item)
+    return out
+
+
+def build_json_payload(now=None):
+    if now is None:
+        now = time.time()
+    items = active_reminders(now=now)
+    reminders_out = []
+    for item in items:
+        at = int(item["at"])
+        rem = max(0, at - int(now))
+        minutes = int(item.get("minutes", 0))
+        msg = str(item.get("message", ""))
+        label = msg if msg else f"{minutes}m reminder"
+        at_time = time.strftime("%H:%M", time.localtime(at))
+        reminders_out.append({
+            "unit": item["unit"],
+            "timer": f"{item['unit']}.timer",
+            "minutes": minutes,
+            "message": msg,
+            "label": label,
+            "remaining": format_remaining(rem),
+            "remainingSeconds": rem,
+            "at": at,
+            "atTime": at_time,
+        })
+    count = len(reminders_out)
+    tooltip = f"{count} reminder{'s' if count != 1 else ''}" if count > 0 else "Set a reminder"
+    return {
+        "count": count,
+        "active": count > 0,
+        "tooltip": tooltip,
+        "reminders": reminders_out,
+    }
+
+
+def cmd_show(as_json=False):
+    # Flush any already-due items if the waiter exited during sleep.
+    fire_due_reminders()
+    payload = build_json_payload()
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    if not payload["reminders"]:
+        notify("Upcoming reminders", "No upcoming reminders")
+        print("No upcoming reminders.")
+        return 0
+    lines = []
+    for idx, r in enumerate(payload["reminders"], start=1):
+        lines.append(f"{r['label']} — in {r['remaining']} ({r['atTime']})")
+        print(f"{idx}. [{r['unit']}] {r['label']} — in {r['remaining']} (at {r['atTime']})")
+    notify("Upcoming reminders", "\n".join(lines))
+    return 0
+
+
+def cmd_clear():
+    def mutate(data):
+        count = len(data["reminders"])
+        data["reminders"] = []
+        return count
+
+    count = locked_update(mutate)
+    stop_waiter()
+    refresh_indicator()
+    notify("Reminders cleared", f"Cancelled {count} reminder(s)." if count else "No active reminders.")
+    print(f"Cleared {count} reminder(s).")
+    return 0
+
+
+def cmd_cancel(selector):
+    sel = str(selector or "").strip()
+    if not sel:
+        print("omdroid-reminder: cancel requires an index or unit id", file=sys.stderr)
+        return 1
+
+    def mutate(data):
+        items = data["reminders"]
+        idx = None
+        if sel.isdigit():
+            i = int(sel) - 1
+            if 0 <= i < len(items):
+                idx = i
+        if idx is None:
+            for i, item in enumerate(items):
+                if item.get("unit", "").startswith(sel):
+                    idx = i
+                    break
+        if idx is None:
+            return None
+        return items.pop(idx)
+
+    removed = locked_update(mutate)
+    if removed is None:
+        print(f"omdroid-reminder: no reminder matching '{sel}'", file=sys.stderr)
+        return 1
+    if active_reminders():
+        wake_or_start_waiter()
+    else:
+        stop_waiter()
+    refresh_indicator()
+    print(f"Cancelled {removed['unit']}")
+    return 0
+
+
+def schedule_reminder(duration_token, message="", start_waiter=True):
+    seconds, minutes = parse_duration_seconds(duration_token)
+    if seconds is None:
+        return None
+    now = time.time()
+    at = int(now + seconds)
+    unit = f"omarchy-reminder-{minutes}m-{int(now)}-{os.getpid()}"
+    clean_msg = message.strip()
+    default_msg = f"{format_remaining(seconds)} is up"
+    entry = {
+        "unit": unit,
+        "minutes": minutes,
+        "seconds": seconds,
+        "message": clean_msg or default_msg,
+        "custom": bool(clean_msg),
+        "createdAt": int(now),
+        "at": at,
+    }
+
+    def mutate(data):
+        data["reminders"].append(entry)
+        return entry
+
+    locked_update(mutate)
+    if start_waiter and os.environ.get("OMDROID_REMINDER_NO_DAEMON", "0") != "1":
+        wake_or_start_waiter()
+    refresh_indicator()
+    at_time = time.strftime("%H:%M", time.localtime(at))
+    title = f"Reminder in {format_remaining(seconds)}"
+    body = f"{entry['message']} (at {at_time})"
+    notify(title, body)
+    print(f"Scheduled: {entry['message']} in {format_remaining(seconds)} (at {at_time})")
+    return entry
+
+
+def cmd_interactive():
+    presets = [
+        f"{GLYPH}\t5 minutes\t5m",
+        f"{GLYPH}\t10 minutes\t10m",
+        f"{GLYPH}\t15 minutes\t15m",
+        f"{GLYPH}\t30 minutes\t30m",
+        f"{GLYPH}\t45 minutes\t45m",
+        f"{GLYPH}\t1 hour\t60m",
+        f"{GLYPH}\t2 hours\t120m",
+        f"{GLYPH}\tCustom in terminal...\t__custom__",
+    ]
+    dur = None
+    if shutil.which("omarchy-menu-select"):
+        proc = subprocess.run(
+            ["omarchy-menu-select", "Remind me in...", *presets],
+            capture_output=True, text=True, check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return 0
+        chosen = proc.stdout.strip()
+        token = chosen.split("\t", 1)[1].strip() if "\t" in chosen else chosen.split()[0]
+        if token == "__custom__":
+            if shutil.which("omarchy-launch-floating-terminal-with-presentation"):
+                subprocess.Popen(
+                    ["omarchy-launch-floating-terminal-with-presentation",
+                     "omdroid-reminder", "--prompt"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                return 0
+            return cmd_prompt()
+        dur = token
+        msg_presets = [
+            f"{GLYPH}\tNo note (just timer)\t__none__",
+            f"{GLYPH}\tTake a break\tTake a break",
+            f"{GLYPH}\tStretch / hydrate\tStretch and hydrate",
+            f"{GLYPH}\tCheck build / deploy\tCheck build and deploy",
+            f"{GLYPH}\tStandup / meeting\tMeeting starting",
+            f"{GLYPH}\tGate / train departure\tTime to leave",
+        ]
+        mproc = subprocess.run(
+            ["omarchy-menu-select", f"Note for {dur} reminder", *msg_presets],
+            capture_output=True, text=True, check=False,
+        )
+        msg = ""
+        if mproc.returncode == 0 and mproc.stdout.strip():
+            mchosen = mproc.stdout.strip()
+            mtok = mchosen.split("\t", 1)[1].strip() if "\t" in mchosen else mchosen
+            if mtok != "__none__":
+                msg = mtok
+        entry = schedule_reminder(dur, msg)
+        return 0 if entry else 1
+    return cmd_prompt()
+
+
+def cmd_prompt():
+    try:
+        dur = input("Remind in (e.g. 15, 30s, 2h): ").strip()
+        if not dur:
+            return 0
+        msg = input("Message (optional): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return 0
+    entry = schedule_reminder(dur, msg)
+    if entry is None:
+        print(f"Invalid duration: {dur}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def usage():
+    print("Usage: omdroid-reminder [-i|--interactive]")
+    print("       omdroid-reminder <minutes|Ns|Nm|Nh> [message]")
+    print("       omdroid-reminder show [-j|--json]")
+    print("       omdroid-reminder cancel <id_or_index>")
+    print("       omdroid-reminder clear")
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args:
+        return cmd_interactive()
+    head = args[0]
+    if head == "_waiter":
+        return run_waiter()
+    if head in ("-h", "--help", "help"):
+        usage()
+        return 0
+    if head in ("-i", "--interactive"):
+        return cmd_interactive()
+    if head == "--prompt":
+        return cmd_prompt()
+    if head in ("show", "list"):
+        if len(args) == 1:
+            return cmd_show(as_json=False)
+        if len(args) == 2 and args[1] in ("-j", "--json"):
+            return cmd_show(as_json=True)
+        usage()
+        return 1
+    if head == "clear":
+        return cmd_clear()
+    if head == "cancel":
+        return cmd_cancel(args[1] if len(args) > 1 else "")
+
+    dur = head
+    msg = " ".join(args[1:])
+    entry = schedule_reminder(dur, msg)
+    if entry is None:
+        usage()
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

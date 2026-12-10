@@ -137,6 +137,12 @@ def main():
     check("trigger: Clipboard History routes to omdroid-cliphist pick",
           trig.get("trigger.clipboard-history", {}).get("action") == "omdroid-cliphist pick",
           str(trig.get("trigger.clipboard-history")))
+    rem = {r["id"]: r for r in visible_rows(a.omarchy, user, tmp, "trigger.reminder")}
+    check("trigger.reminder: Set/Show/Clear route to omdroid-reminder",
+          rem.get("trigger.reminder.set", {}).get("action") == "omdroid-reminder -i" and
+          rem.get("trigger.reminder.show", {}).get("action") == "omdroid-reminder show" and
+          rem.get("trigger.reminder.clear", {}).get("action") == "omdroid-reminder clear",
+          str(rem))
 
     once = open(user).read()
     ext("apply", user)

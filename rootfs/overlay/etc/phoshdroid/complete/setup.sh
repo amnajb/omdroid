@@ -115,11 +115,30 @@ fi
 if [ "$menu" != 0 ]; then
     [ -f "$D/bin/omdroid-menu-action" ] && link_ours omdroid-menu-action "$D/bin/omdroid-menu-action"
     [ -f "$D/bin/omdroid-cliphist" ] && link_ours omdroid-cliphist "$D/bin/omdroid-cliphist"
+    [ -f "$D/bin/omdroid-reminder" ] && link_ours omdroid-reminder "$D/bin/omdroid-reminder"
     python3 "$D/omdroid-menu-ext.py" apply 2>&1 | tee -a "$LOG" || setup_failed=1
 else
     [ "$(readlink "$BIN/omdroid-menu-action" 2> /dev/null)" = "$D/bin/omdroid-menu-action" ] && { rm -f "$BIN/omdroid-menu-action" || setup_failed=1; }
     [ "$(readlink "$BIN/omdroid-cliphist" 2> /dev/null)" = "$D/bin/omdroid-cliphist" ] && { rm -f "$BIN/omdroid-cliphist" || setup_failed=1; }
+    [ "$(readlink "$BIN/omdroid-reminder" 2> /dev/null)" = "$D/bin/omdroid-reminder" ] && { rm -f "$BIN/omdroid-reminder" || setup_failed=1; }
     python3 "$D/omdroid-menu-ext.py" remove 2>&1 | tee -a "$LOG" || setup_failed=1
+fi
+
+# omarchy-reminder: stock script depends on systemd-run --user (absent under proot).
+rem_link=$BIN/omarchy-reminder
+rem_ours=$D/bin/omdroid-reminder
+rem_real=$OMARCHY_BIN/omarchy-reminder
+rem_cur=$(readlink "$rem_link" 2> /dev/null || true)
+if [ "$all" != 0 ] && [ -f "$rem_ours" ]; then
+    if { [ ! -e "$rem_link" ] && [ ! -L "$rem_link" ]; } || [ "$rem_cur" = "$rem_ours" ] || [ "$rem_cur" = "$rem_real" ]; then
+        link_ours omarchy-reminder "$rem_ours"
+    fi
+elif [ "$rem_cur" = "$rem_ours" ]; then
+    if [ -e "$rem_real" ]; then
+        ln -sfn "$rem_real" "$rem_link" || setup_failed=1
+    else
+        rm -f "$rem_link" || setup_failed=1
+    fi
 fi
 
 # --- Brave -----------------------------------------------------------------------
