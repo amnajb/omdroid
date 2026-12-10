@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Travel audio diagnostics and silent-coding battery helper for Omdroid.
+
+Why `silent` exists on APK 0.0.27:
+  The 0.0.27 release loads PulseAudio's `module-aaudio-sink` without `pm=1`, so
+  Android's AAudio stream burns ~78% of one CPU core even when nothing is playing.
+  Calling `pactl unload-module` hits an AB-BA deadlock inside `AAudioStream_close`,
+  so we never unload the module at runtime. Instead, `omdroid-audio silent --yes`
+  sends SIGKILL to `pulseaudio` for silent flight/train coding; restarting the
+  Omdroid app brings audio back cleanly.
+
+Usage:
+    omdroid-audio [status] [--json]
+    omdroid-audio test [--freq 440] [--seconds 0.4]
+    omdroid-audio volume
+    omdroid-audio silent [--yes] [--force]
+"""
+import argparse
+import io
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+
+BRIDGE = os.environ.get(
+    "OMDROID_ANDROID_CONTROL",
+    "/etc/phoshdroid/omamobile/plugins/omdroid.android/android-control.py",
+)
+
+
+def find_pulseaudio():
+    my_pid = os.getpid()
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    found = []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == my_pid:
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        cmdline = raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+        if comm == "pulseaudio" or (cmdline and Path(cmdline.split()[0]).name == "pulseaudio"):
+            found.append((pid, cmdline))
+    return found
+
+
+def sample_cpu_percent(pid, window=0.35):
+    """Estimate single-process CPU% from /proc/<pid>/stat over a short window."""
+    stat_path = Path(f"/proc/{pid}/stat")
+    clk = os.sysconf("SC_CLK_TCK")
+
+    def read_ticks():
+        text = stat_path.read_text(encoding="utf-8")
+        # comm is enclosed in parentheses and may contain spaces.
+        rparen = text.rfind(")")
+        fields = text[rparen + 2:].split()
+        # utime = index 11, stime = index 12 after state (index 0).
+        return int(fields[11]) + int(fields[12])
+
+    try:
+        t0 = read_ticks()
+        wall0 = time.monotonic()
+        time.sleep(window)
+        t1 = read_ticks()
+        wall1 = time.monotonic()
+    except (OSError, ValueError, IndexError):
+        return None
+    dt = max(0.01, wall1 - wall0)
+    return round(((t1 - t0) / clk) / dt * 100.0, 1)
+
+
+def get_status(sample_cpu=True):
+    procs = find_pulseaudio()
+    running = bool(procs)
+    pid = procs[0][0] if procs else None
+    cmdline = procs[0][1] if procs else ""
+    pm1 = "pm=1" in cmdline
+    cpu = sample_cpu_percent(pid) if (sample_cpu and pid is not None) else None
+
+    sink = None
+    sample_spec = None
+    active_inputs = 0
+    if shutil.which("pactl"):
+        info = subprocess.run(["pactl", "info"], capture_output=True, text=True, check=False)
+        if info.returncode == 0:
+            for line in info.stdout.splitlines():
+                if line.startswith("Default Sink:"):
+                    sink = line.split(":", 1)[1].strip()
+                elif line.startswith("Default Sample Specification:"):
+                    sample_spec = line.split(":", 1)[1].strip()
+        inp = subprocess.run(["pactl", "list", "short", "sink-inputs"], capture_output=True, text=True, check=False)
+        if inp.returncode == 0:
+            active_inputs = len([l for l in inp.stdout.splitlines() if l.strip()])
+
+    return {
+        "running": running,
+        "pid": pid,
+        "pm1_enabled": pm1,
+        "cpu_percent": cpu,
+        "sink": sink,
+        "sample_spec": sample_spec,
+        "active_streams": active_inputs,
+        "idle_drain_risk": bool(running and not pm1),
+    }
+
+
+def make_sine_wav(freq=440.0, seconds=0.4, rate=48000, amplitude=0.22):
+    buf = io.BytesIO()
+    nframes = max(1, int(rate * seconds))
+    fade = min(nframes // 8, int(rate * 0.02))
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        frames = bytearray()
+        for i in range(nframes):
+            env = 1.0
+            if fade > 0:
+                if i < fade:
+                    env = i / fade
+                elif i > nframes - fade:
+                    env = (nframes - i) / fade
+            sample = int(32767 * amplitude * env * math.sin(2.0 * math.pi * freq * i / rate))
+            frames.extend(struct.pack("<hh", sample, sample))
+        wf.writeframes(bytes(frames))
+    return buf.getvalue()
+
+
+def cmd_status(args):
+    st = get_status(sample_cpu=not args.no_cpu)
+    if args.json:
+        print(json.dumps(st, indent=2))
+        return 0
+    if not st["running"]:
+        print("Audio:   silent (PulseAudio is not running; restart Omdroid app to restore audio)")
+        return 0
+    print(f"Audio:   PulseAudio running (pid {st['pid']})")
+    print(f"Sink:    {st['sink'] or 'unknown'} ({st['sample_spec'] or '-'})")
+    print(f"Streams: {st['active_streams']} active")
+    if st["cpu_percent"] is not None:
+        print(f"CPU:     {st['cpu_percent']}% of one core")
+    print(f"AAudio:  {'pm=1 enabled (low idle power)' if st['pm1_enabled'] else 'pm=1 NOT set (0.0.27 idle CPU drain)'}")
+    if st["idle_drain_risk"]:
+        print("Tip:     run `omdroid-audio silent` before a long silent coding session to save battery.")
+    return 0
+
+
+def cmd_test(args):
+    wav_bytes = make_sine_wav(freq=args.freq, seconds=args.seconds)
+    fd, tmp_wav = tempfile.mkstemp(prefix="omdroid-tone-", suffix=".wav")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(wav_bytes)
+        if shutil.which("paplay"):
+            cmd = ["paplay", tmp_wav]
+        elif shutil.which("aplay"):
+            cmd = ["aplay", "-q", tmp_wav]
+        elif shutil.which("mpv"):
+            cmd = ["mpv", "--no-video", "--ao=pulse", "--really-quiet", tmp_wav]
+        else:
+            print("omdroid-audio: need paplay, aplay, or mpv to play test tone", file=sys.stderr)
+            return 1
+        res = subprocess.run(cmd, check=False)
+        if res.returncode != 0:
+            print(f"omdroid-audio: playback failed (exit {res.returncode})", file=sys.stderr)
+            return res.returncode
+        print(f"Played {args.seconds:.2f}s {args.freq:.0f}Hz test tone via {cmd[0]}.")
+        return 0
+    finally:
+        try:
+            os.unlink(tmp_wav)
+        except OSError:
+            pass
+
+
+def cmd_volume(_args):
+    if os.path.isfile(BRIDGE):
+        res = subprocess.run([sys.executable, BRIDGE, "volume"], check=False)
+        if res.returncode == 0:
+            print("Opened Android Volume settings.")
+            return 0
+    print("Could not reach Android volume bridge; adjust volume with the tablet hardware keys.", file=sys.stderr)
+    return 1
+
+
+def cmd_silent(args):
+    st = get_status(sample_cpu=False)
+    if not st["running"]:
+        print("PulseAudio is already stopped (silent mode active).")
+        return 0
+    if st["pm1_enabled"] and not args.force:
+        print("PulseAudio already runs with pm=1 (low idle power); silent kill is unnecessary (pass --force to override).")
+        return 0
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("omdroid-audio silent: pass --yes in non-interactive mode.", file=sys.stderr)
+            return 2
+        print("This stops PulseAudio with SIGKILL to end the 0.0.27 AAudio idle CPU drain (~78% of 1 core).")
+        print("Audio will stay silent until you restart the Omdroid Android app.")
+        ans = input("Proceed? [y/N] ").strip().lower()
+        if ans not in ("y", "yes"):
+            print("Cancelled.")
+            return 0
+    pid = st["pid"]
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError as exc:
+        print(f"omdroid-audio: failed to stop pulseaudio (pid {pid}): {exc}", file=sys.stderr)
+        return 1
+    print(f"Stopped PulseAudio (pid {pid}). Audio is silent until you restart the Omdroid app.")
+    return 0
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog="omdroid-audio", description="Omdroid travel audio & battery helper")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_st = sub.add_parser("status", help="Show PulseAudio sink, pm=1 flag, and CPU usage")
+    p_st.add_argument("--json", action="store_true")
+    p_st.add_argument("--no-cpu", action="store_true", help="Skip 0.35s CPU sample")
+    p_st.set_defaults(func=cmd_status)
+
+    p_t = sub.add_parser("test", help="Play a short 48 kHz test tone")
+    p_t.add_argument("--freq", type=float, default=440.0)
+    p_t.add_argument("--seconds", type=float, default=0.4)
+    p_t.set_defaults(func=cmd_test)
+
+    p_v = sub.add_parser("volume", help="Open Android volume settings")
+    p_v.set_defaults(func=cmd_volume)
+
+    p_s = sub.add_parser("silent", help="Stop 0.0.27 idle AAudio CPU drain for silent travel coding")
+    p_s.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
+    p_s.add_argument("--force", action="store_true", help="Stop even if pm=1 is enabled")
+    p_s.set_defaults(func=cmd_silent)
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    if not getattr(args, "cmd", None):
+        args = ap.parse_args(["status"])
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

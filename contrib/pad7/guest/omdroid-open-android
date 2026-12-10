@@ -1,0 +1,66 @@
+#!/bin/bash
+# omdroid-open-android — hand a URL (e.g. YouTube) from Omdroid to Android.
+#
+# Hardware-decoded video playback (YouTube for kids, streaming apps) is much smoother
+# and cooler in native Android apps than inside a proot Chromium window. This helper
+# copies the URL onto the Wayland clipboard (which omdroid-clipboard.py syncs to
+# Android immediately), posts a toast, and hands the screen back to Android.
+#
+# Usage:
+#   omdroid-open-android [URL]
+#   (when URL is omitted, uses the current clipboard text if it looks like a URL)
+set -u
+
+notify() {
+    local title="$1" body="$2"
+    if command -v omarchy-notification-send >/dev/null 2>&1; then
+        omarchy-notification-send --app-name Omdroid "$title" "$body" >/dev/null 2>&1 || true
+    elif command -v notify-send >/dev/null 2>&1; then
+        notify-send -a Omdroid -- "$title" "$body" >/dev/null 2>&1 || true
+    fi
+}
+
+pick_wayland_display() {
+    local rt="${XDG_RUNTIME_DIR:-}" s
+    if [ -n "$rt" ] && [ -d "$rt" ]; then
+        for s in "$rt"/wayland-*; do
+            [ -e "$s" ] || continue
+            s=${s##*/}
+            case "$s" in
+                *.lock|wayland-omarchy) continue ;;
+                *) printf '%s\n' "$s"; return 0 ;;
+            esac
+        done
+    fi
+    printf '%s\n' "${WAYLAND_DISPLAY:-}"
+}
+
+url=${1:-}
+wd=$(pick_wayland_display)
+
+if [ -z "$url" ] && command -v wl-paste >/dev/null 2>&1; then
+    url=$(WAYLAND_DISPLAY="$wd" wl-paste --no-newline 2>/dev/null || true)
+fi
+
+case "$url" in
+    http://*|https://*) ;;
+    *)
+        notify "Open in Android" "Pass an http(s) URL or copy one to the clipboard first."
+        echo "usage: omdroid-open-android <https://...>" >&2
+        exit 2
+        ;;
+esac
+
+if command -v wl-copy >/dev/null 2>&1; then
+    printf '%s' "$url" | WAYLAND_DISPLAY="$wd" wl-copy
+    # Brief pause so omdroid-clipboard.py forwards the URL to Android's clipboard
+    # before Android moves Omdroid to the background.
+    sleep 0.35
+fi
+
+notify "URL ready in Android" "Copied to Android clipboard — paste in Android Chrome/YouTube."
+printf 'Copied to Android clipboard: %s\n' "$url"
+
+if [ "${OMDROID_OPEN_NO_HOME:-0}" != 1 ] && command -v omdroid-session >/dev/null 2>&1; then
+    omdroid-session home >/dev/null 2>&1 || true
+fi

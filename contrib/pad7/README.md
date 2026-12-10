@@ -12,6 +12,14 @@ guest or reversible on the Android side.
   launch). Started from `~/.config/hypr/autostart.lua`.
 - `omdroid-skill/SKILL.md` — agent skill telling AI CLIs what is different under Omdroid
   (never full-upgrade, no systemd, user config only, boxes workflow).
+- `omdroid-doctor` — fast health, battery, and daily-app audit (`--json`, `--quiet`) covering
+  display/VFR, PulseAudio/AAudio `pm=1` drain, clipboard bridge & history, `~/Phone` storage,
+  backup freshness, DNS/SSH/`herdr`, and installed dev/media/parity tools.
+- `omdroid-audio` — travel audio & battery helper (`status`, `test`, `volume`, and `silent --yes`
+  to end the APK 0.0.27 idle AAudio CPU drain safely via `SIGKILL` without hitting the
+  `AAudioStream_close` deadlock).
+- `omdroid-open-android` — copies an `http(s)` URL onto the bridged clipboard and hands focus
+  to Android (handy for hardware-decoded YouTube or Android-native apps).
 
 ## boxes/
 `boxes` — multi-session SSH to Linux boxes over Tailscale: Super+Shift+R picker (fzf, multi-select),

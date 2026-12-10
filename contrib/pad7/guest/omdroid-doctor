@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Health, battery, and daily-app audit for Omdroid on Xiaomi Pad 7.
+
+Usage:
+    omdroid-doctor [--json] [--quiet]
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+
+def run_quiet(cmd, timeout=3.0):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def find_proc_matching(substr):
+    """Find PIDs whose /proc/<pid>/cmdline contains substr (no pgrep -f self-match)."""
+    my_pid = os.getpid()
+    matches = []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return matches
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == my_pid:
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        cmdline = raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+        if substr in cmdline:
+            matches.append((pid, cmdline))
+    return matches
+
+
+def check_result(section, name, status, detail=""):
+    # status in {"ok", "warn", "fail", "info"}
+    return {"section": section, "name": name, "status": status, "detail": detail}
+
+
+def collect_checks():
+    home = Path.home()
+    phone = Path(os.environ.get("OMDROID_PHONE_DIR", str(home / "Phone")))
+    results = []
+
+    # 1. Session & Display
+    wd = os.environ.get("WAYLAND_DISPLAY", "")
+    hypr = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    xdisp = os.environ.get("DISPLAY", "")
+    if wd or hypr:
+        results.append(check_result("session", "Wayland/Hyprland", "ok", f"WAYLAND_DISPLAY={wd or '-'} HYPR={bool(hypr)} DISPLAY={xdisp or '-'}"))
+    else:
+        results.append(check_result("session", "Wayland/Hyprland", "info", "Not inside active Wayland env (normal over bare SSH)"))
+
+    ui_file = home / ".config/omdroid/ui"
+    ui_mode = ui_file.read_text(encoding="utf-8", errors="replace").strip() if ui_file.is_file() else "mobile (default)"
+    results.append(check_result("session", "UI mode", "ok", ui_mode))
+
+    fit = find_proc_matching("fit-x11.py")
+    watch = find_proc_matching("omarchy-watch.py")
+    results.append(check_result(
+        "session", "fit-x11 / omarchy-watch",
+        "ok" if (fit and watch) else ("warn" if (fit or watch) else "info"),
+        f"fit-x11={len(fit)} watch={len(watch)}",
+    ))
+
+    lnf = home / ".config/hypr/looknfeel.lua"
+    vfr_ok = False
+    if lnf.is_file():
+        txt = lnf.read_text(encoding="utf-8", errors="replace")
+        vfr_ok = ("vfr = true" in txt) or ("vfr=true" in txt)
+    results.append(check_result(
+        "session", "Hyprland VFR",
+        "ok" if vfr_ok else "warn",
+        "debug.vfr = true enabled" if vfr_ok else "vfr = true not found in ~/.config/hypr/looknfeel.lua",
+    ))
+
+    # 2. Audio & Battery
+    pa_procs = find_proc_matching("pulseaudio")
+    pactl = run_quiet(["pactl", "info"]) if shutil.which("pactl") else None
+    if pactl and pactl.returncode == 0:
+        sink = next((line.split(":", 1)[1].strip() for line in pactl.stdout.splitlines() if line.startswith("Default Sink:")), "unknown")
+        has_pm1 = any("pm=1" in cmd for _, cmd in pa_procs)
+        if pa_procs and not has_pm1:
+            results.append(check_result(
+                "audio", "PulseAudio / AAudio", "warn",
+                f"sink={sink}; module-aaudio-sink running without pm=1 (0.0.27 idle CPU drain; use `omdroid-audio silent` when coding silently)",
+            ))
+        else:
+            results.append(check_result("audio", "PulseAudio / AAudio", "ok", f"sink={sink}" + (" (pm=1)" if has_pm1 else "")))
+    else:
+        results.append(check_result("audio", "PulseAudio / AAudio", "info", "PulseAudio not running (silent mode or outside desktop)"))
+
+    # 3. Clipboard, History & Android Share
+    clip_procs = find_proc_matching("omdroid-clipboard.py")
+    results.append(check_result(
+        "clipboard", "Clipboard bridge",
+        "ok" if clip_procs else "warn",
+        f"running (pid {clip_procs[0][0]})" if clip_procs else "omdroid-clipboard.py not running",
+    ))
+    cliphist_bin = shutil.which("omdroid-cliphist")
+    cliphist_file = Path(os.environ.get("XDG_STATE_HOME") or str(home / ".local/state")) / "omdroid/cliphist.json"
+    if cliphist_bin:
+        count = 0
+        if cliphist_file.is_file():
+            try:
+                count = len(json.loads(cliphist_file.read_text(encoding="utf-8")).get("entries", []))
+            except (OSError, ValueError):
+                pass
+        results.append(check_result("clipboard", "Clipboard history", "ok", f"{count} item(s) in {cliphist_file}"))
+    else:
+        results.append(check_result("clipboard", "Clipboard history", "warn", "omdroid-cliphist not in PATH"))
+
+    phone_ok = phone.is_dir() and os.access(phone, os.R_OK | os.W_OK)
+    results.append(check_result(
+        "storage", "Android storage (~/Phone)",
+        "ok" if phone_ok else "fail",
+        f"{phone} read/write" if phone_ok else f"{phone} missing or not writable (grant All Files Access in Android)",
+    ))
+
+    # 4. Backups
+    backup_dir = Path(os.environ.get("OMDROID_BACKUP_DIR", str(phone / "Backups/Omdroid")))
+    archives = sorted(backup_dir.glob("omdroid-backup-*.tar.*"), key=lambda p: p.stat().st_mtime, reverse=True) if backup_dir.is_dir() else []
+    if archives:
+        age_days = (time.time() - archives[0].stat().st_mtime) / 86400.0
+        st = "ok" if age_days <= 7.0 else "warn"
+        results.append(check_result("storage", "Workspace backup", st, f"latest {archives[0].name} ({age_days:.1f}d ago, {len(archives)} total)"))
+    else:
+        results.append(check_result("storage", "Workspace backup", "warn", f"no backups in {backup_dir} (run `omdroid-backup create`)"))
+
+    # 5. Network, SSH & Herdr
+    resolv = Path("/etc/resolv.conf")
+    if resolv.is_file():
+        ns = [line.split()[1] for line in resolv.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip().startswith("nameserver ")]
+        results.append(check_result("network", "DNS (/etc/resolv.conf)", "ok" if ns else "fail", ", ".join(ns) or "no nameservers"))
+    else:
+        results.append(check_result("network", "DNS (/etc/resolv.conf)", "fail", "/etc/resolv.conf missing"))
+
+    sshd_procs = find_proc_matching("sshd")
+    results.append(check_result("network", "SSH server", "ok" if sshd_procs else "info", f"{len(sshd_procs)} sshd proc(s)"))
+
+    herdr_bin = shutil.which("herdr")
+    herdr_sess = home / ".config/herdr/sessions"
+    if herdr_bin:
+        is_link = herdr_sess.is_symlink()
+        target = os.readlink(herdr_sess) if is_link else str(herdr_sess)
+        if is_link and target.startswith("/tmp"):
+            results.append(check_result("coding", "herdr", "ok", f"{herdr_bin} (sessions -> {target}, sun_path safe)"))
+        else:
+            results.append(check_result("coding", "herdr", "warn", f"{herdr_bin} present, but ~/.config/herdr/sessions is not symlinked to /tmp/h (run omdroid-herdr-setup)"))
+    else:
+        results.append(check_result("coding", "herdr", "info", "not installed (run omdroid-herdr-setup)"))
+
+    # 6. Daily Coding, Media & Parity Tools
+    groups = [
+        ("coding", "Core dev tools", ["git", "nvim", "foot", "tmux", "rg", "fzf", "jq", "python3"]),
+        ("coding", "AI & remote tools", ["gh", "claude", "codex", "boxes", "agents", "peek"]),
+        ("media", "Browser & media", ["mpv", "ffmpeg", "playerctl", "cliamp", "omdroid-media", "omdroid-cliamp-header"]),
+        ("parity", "Omdroid parity tools", ["omdroid-share", "omdroid-backup", "omdroid-cliphist", "omdroid-reminder", "omdroid-menu-action"]),
+        ("parity", "Capture & OCR/QR", ["grim", "slurp", "wl-copy", "wl-paste", "tesseract", "zbarimg"]),
+    ]
+    for section, label, cmds in groups:
+        present = [c for c in cmds if shutil.which(c)]
+        missing = [c for c in cmds if not shutil.which(c)]
+        status = "ok" if not missing else ("warn" if present else "fail")
+        detail = f"{len(present)}/{len(cmds)} present"
+        if missing:
+            detail += f" (missing: {', '.join(missing)})"
+        results.append(check_result(section, label, status, detail))
+
+    browsers = [b for b in ("chromium", "brave", "firefox") if shutil.which(b)]
+    results.append(check_result("media", "Desktop browser", "ok" if browsers else "warn", ", ".join(browsers) or "none found"))
+
+    return results
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="omdroid-doctor", description="Omdroid Pad 7 health and daily-app audit")
+    ap.add_argument("--json", action="store_true", help="Output structured JSON report")
+    ap.add_argument("--quiet", action="store_true", help="Show only warnings and failures")
+    args = ap.parse_args(argv)
+
+    checks = collect_checks()
+    summary = {
+        "ok": sum(1 for c in checks if c["status"] == "ok"),
+        "warn": sum(1 for c in checks if c["status"] == "warn"),
+        "fail": sum(1 for c in checks if c["status"] == "fail"),
+        "info": sum(1 for c in checks if c["status"] == "info"),
+    }
+
+    if args.json:
+        print(json.dumps({"summary": summary, "checks": checks}, ensure_ascii=False, indent=2))
+        return 1 if summary["fail"] > 0 else 0
+
+    tags = {"ok": " OK ", "warn": "WARN", "fail": "FAIL", "info": "INFO"}
+    for c in checks:
+        if args.quiet and c["status"] not in ("warn", "fail"):
+            continue
+        print(f"[{tags[c['status']]}] {c['section']:<9} {c['name']:<26} {c['detail']}")
+    print(f"\nSummary: {summary['ok']} ok, {summary['warn']} warn, {summary['fail']} fail, {summary['info']} info")
+    return 1 if summary["fail"] > 0 else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
