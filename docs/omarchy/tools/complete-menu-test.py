@@ -93,9 +93,15 @@ def main():
     print(ext("apply", user))
     rows = visible_rows(a.omarchy, user, tmp)
     labels = [r["label"] for r in rows]
-    expected_system = [r["label"] for r in base_rows if r["id"] == "system.about"] + ["Back to Android", "Logout", "Restart", "Shutdown"]
-    check("block: Screensaver, Lock, Hibernate, Snapshots and BIOS are hidden", labels == expected_system, str(labels))
+    expected_system = [r["label"] for r in base_rows if r["id"] == "system.about"] + [
+        "Back to Android", "Logout", "Workspace Backup", "Restart", "Shutdown",
+    ]
+    check("block: Screensaver, Lock, Hibernate and BIOS are hidden; Snapshots runs Workspace Backup",
+          labels == expected_system, str(labels))
     by = {r["id"]: r for r in rows}
+    check("block: Snapshots routes to omdroid-backup menu",
+          "omdroid-backup menu" in by.get("system.snapshots", {}).get("action", ""),
+          str(by.get("system.snapshots")))
     check("block: Suspend runs omdroid-session home", by["system.suspend"]["action"] == "omdroid-session home",
           str(by.get("system.suspend")))
     check("block: Logout, Restart and Shutdown route to Omdroid wrappers with icons",

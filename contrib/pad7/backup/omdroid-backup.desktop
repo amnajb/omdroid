@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Workspace Backup
+GenericName=Backup & Restore
+Comment=Back up Omdroid configs, scripts, and projects to ~/Phone/Backups/Omdroid
+Exec=sh -c '"$HOME/.local/bin/omdroid-backup" menu'
+Icon=drive-harddisk
+Terminal=false
+Categories=System;Utility;
+Keywords=backup;snapshot;restore;omdroid;
+StartupNotify=false

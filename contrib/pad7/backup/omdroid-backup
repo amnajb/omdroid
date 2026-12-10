@@ -1,0 +1,599 @@
+#!/usr/bin/env python3
+"""omdroid-backup — portable workspace backup & restore for Omdroid (survives APK wipes).
+
+Exports guest dotfiles, user configs, scripts, SSH keys, and optional project directories
+into a verified .tar.gz archive on Android shared storage (~/Phone/Backups/Omdroid/) with:
+  - Free-space check before writing
+  - Atomic staging (.tmp -> rename) so interrupted exports never leave corrupt archives
+  - Embedded MANIFEST.json with per-file SHA-256 digests + sidecar .sha256 checksum
+  - Full preservation of dotfiles, symlinks, and POSIX executable/private modes (0755/0700/0600)
+  - Strict pre-restore validation: rejects corrupt archives, checksum mismatches, and
+    path-traversal members before touching a single file in the target directory
+
+Usage:
+  omdroid-backup create [--dest DIR] [--include PATH...] [--include-projects] [--name TAG]
+  omdroid-backup list [--dest DIR] [--json]
+  omdroid-backup verify <archive>
+  omdroid-backup restore <archive> (--target DIR | --in-place) [--no-prebackup]
+  omdroid-backup prune [--dest DIR] [--keep 5]
+  omdroid-backup menu
+"""
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+
+FORMAT_VERSION = 1
+HOME = Path(os.environ.get("HOME", "/home/omarchy"))
+PHONE = Path(os.environ.get("OMDROID_PHONE_DIR", str(HOME / "Phone")))
+DEFAULT_DEST = Path(os.environ.get("OMDROID_BACKUP_DIR", str(PHONE / "Backups" / "Omdroid")))
+
+# Default home-relative paths to back up (all optional — missing ones are skipped).
+DEFAULT_PATHS = [
+    ".config",
+    ".ssh",
+    ".local/bin",
+    ".local/lib",
+    ".local/share/applications",
+    ".local/state/omdroid",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    ".gitconfig",
+    ".tmux.conf",
+    ".zshrc",
+    ".asoundrc",
+]
+
+PROJECT_PATHS = [
+    "Projects",
+    "Documents",
+]
+
+# Directory names skipped anywhere in the tree (caches, regenerated artifacts, browser blobs).
+SKIP_DIRS = {
+    "__pycache__",
+    "node_modules",
+    ".cache",
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "GrShaderCache",
+    "GraphiteDawnCache",
+    "ShaderCache",
+    "Service Worker",
+    "DawnCache",
+    "Crash Reports",
+    "BrowserMetrics",
+    "Safe Browsing",
+    "component_crx_cache",
+    "extensions_crx_cache",
+    "Phone",
+    "Backups",
+}
+
+SKIP_FILES = {
+    "SingletonLock",
+    "SingletonCookie",
+    "SingletonSocket",
+    ".DS_Store",
+}
+
+
+def notify(title, body, urgency="normal"):
+    if shutil.which("omarchy-notification-send"):
+        subprocess.run(
+            ["omarchy-notification-send", "--app-name", "Omdroid Backup", "-u", urgency, title, body],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+    elif shutil.which("notify-send"):
+        subprocess.run(
+            ["notify-send", "-a", "Omdroid Backup", "-u", urgency, "--", title, body],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_stream(stream):
+    h = hashlib.sha256()
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        h.update(chunk)
+    return h.hexdigest()
+
+
+def fmt_size(num):
+    val = float(num)
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024 or unit == "GB":
+            return f"{val:.0f}{unit}" if unit in ("B", "KB") else f"{val:.1f}{unit}"
+        val /= 1024.0
+    return f"{val:.1f}GB"
+
+
+def omarchy_version():
+    for p in (Path("/usr/share/omarchy/version"), Path("/etc/phoshdroid/version")):
+        try:
+            if p.is_file():
+                return p.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            pass
+    return "unknown"
+
+
+def collect_entries(home, rel_paths):
+    """Collect (arcname, full_path, lstat_info) safely without crossing into ~/Phone."""
+    home = home.resolve()
+    phone_resolved = PHONE.resolve() if PHONE.exists() else None
+    entries = []
+    seen = set()
+
+    def add_one(full_path, rel_str):
+        if rel_str in seen:
+            return
+        try:
+            st = full_path.lstat()
+        except OSError:
+            return
+        if stat.S_ISSOCK(st.st_mode) or stat.S_ISFIFO(st.st_mode) or stat.S_ISBLK(st.st_mode) or stat.S_ISCHR(st.st_mode):
+            return
+        if stat.S_ISLNK(st.st_mode):
+            seen.add(rel_str)
+            entries.append((rel_str, full_path, st))
+            return
+        if stat.S_ISREG(st.st_mode):
+            if full_path.name in SKIP_FILES:
+                return
+            seen.add(rel_str)
+            entries.append((rel_str, full_path, st))
+            return
+        if stat.S_ISDIR(st.st_mode):
+            if phone_resolved is not None:
+                try:
+                    if full_path.resolve() == phone_resolved:
+                        return
+                except OSError:
+                    pass
+            seen.add(rel_str)
+            entries.append((rel_str, full_path, st))
+            try:
+                children = sorted(full_path.iterdir(), key=lambda p: p.name)
+            except OSError:
+                return
+            for child in children:
+                if child.name in SKIP_DIRS or child.name in SKIP_FILES:
+                    continue
+                add_one(child, f"{rel_str}/{child.name}")
+
+    for raw in rel_paths:
+        p = Path(raw)
+        if p.is_absolute():
+            try:
+                rel = p.resolve().relative_to(home)
+            except ValueError:
+                print(f"omdroid-backup: skipping path outside HOME: {raw}", file=sys.stderr)
+                continue
+            full = home / rel
+            rel_str = rel.as_posix()
+        else:
+            rel_str = Path(raw).as_posix()
+            while rel_str.startswith("./"):
+                rel_str = rel_str[2:]
+            rel_str = rel_str.lstrip("/")
+            if not rel_str or rel_str == "." or rel_str.startswith("..") or "/../" in rel_str:
+                continue
+            full = home / rel_str
+        if full.exists() or full.is_symlink():
+            add_one(full, rel_str)
+
+    return entries
+
+
+def ensure_writable_dest(dest):
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        probe = dest / f".omdroid-backup-probe-{os.getpid()}"
+        probe.write_bytes(b"")
+        probe.unlink()
+        return True
+    except OSError as exc:
+        msg = f"Cannot write backups to {dest}: {exc}"
+        notify("Backup destination unavailable", msg)
+        print(f"omdroid-backup: {msg}", file=sys.stderr)
+        return False
+
+
+def cmd_create(args):
+    dest = Path(args.dest) if args.dest else DEFAULT_DEST
+    if not ensure_writable_dest(dest):
+        return 1
+
+    rel_paths = list(DEFAULT_PATHS)
+    if args.include_projects:
+        rel_paths.extend(PROJECT_PATHS)
+    if args.include:
+        rel_paths.extend(args.include)
+
+    entries = collect_entries(HOME, rel_paths)
+    total_raw = sum(st.st_size for _, _, st in entries if stat.S_ISREG(st.st_mode))
+
+    # Free-space check: require at least raw payload + 32 MiB headroom (conservative vs gzip).
+    try:
+        free_bytes = shutil.disk_usage(dest).free
+        need_bytes = total_raw + (32 * 1024 * 1024)
+        if free_bytes < need_bytes:
+            msg = f"Not enough free space in {dest} (have {fmt_size(free_bytes)}, need ~{fmt_size(need_bytes)})"
+            notify("Backup skipped (low space)", msg)
+            print(f"omdroid-backup: {msg}", file=sys.stderr)
+            return 1
+    except OSError:
+        pass
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    tag = f"-{args.name}" if args.name else ""
+    archive = dest / f"omdroid-backup-{stamp}{tag}.tar.gz"
+    tmp = dest / f".{archive.name}.tmp.{os.getpid()}"
+    sidecar = dest / f"{archive.name}.sha256"
+
+    file_hashes = {}
+    dir_count = 0
+    link_count = 0
+
+    try:
+        with tarfile.open(tmp, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+            for arcname, full_path, st in entries:
+                member_name = f"home/{arcname}"
+                if stat.S_ISLNK(st.st_mode):
+                    ti = tarfile.TarInfo(name=member_name)
+                    ti.type = tarfile.SYMTYPE
+                    ti.linkname = os.readlink(full_path)
+                    ti.mtime = int(st.st_mtime)
+                    ti.mode = 0o777
+                    tf.addfile(ti)
+                    link_count += 1
+                elif stat.S_ISDIR(st.st_mode):
+                    ti = tarfile.TarInfo(name=member_name)
+                    ti.type = tarfile.DIRTYPE
+                    ti.mode = stat.S_IMODE(st.st_mode)
+                    ti.mtime = int(st.st_mtime)
+                    tf.addfile(ti)
+                    dir_count += 1
+                elif stat.S_ISREG(st.st_mode):
+                    digest = sha256_file(full_path)
+                    ti = tf.gettarinfo(str(full_path), arcname=member_name)
+                    ti.uid = 1000
+                    ti.gid = 1000
+                    ti.uname = "omarchy"
+                    ti.gname = "omarchy"
+                    with open(full_path, "rb") as fh:
+                        tf.addfile(ti, fh)
+                    file_hashes[member_name] = {
+                        "sha256": digest,
+                        "size": st.st_size,
+                        "mode": stat.S_IMODE(st.st_mode),
+                    }
+
+            manifest = {
+                "format": FORMAT_VERSION,
+                "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "omarchy_version": omarchy_version(),
+                "file_count": len(file_hashes),
+                "dir_count": dir_count,
+                "symlink_count": link_count,
+                "raw_bytes": total_raw,
+                "files": file_hashes,
+            }
+            mbytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            mti = tarfile.TarInfo(name="MANIFEST.json")
+            mti.size = len(mbytes)
+            mti.mode = 0o644
+            mti.mtime = int(time.time())
+            tf.addfile(mti, io.BytesIO(mbytes))
+
+        archive_sha = sha256_file(tmp)
+        os.replace(tmp, archive)
+        sidecar_tmp = dest / f".{sidecar.name}.tmp.{os.getpid()}"
+        sidecar_tmp.write_text(f"{archive_sha}  {archive.name}\n", encoding="utf-8")
+        os.replace(sidecar_tmp, sidecar)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+    size_str = fmt_size(archive.stat().st_size)
+    notify("Workspace backup saved", f"{archive.name} ({size_str}, {len(file_hashes)} files)", urgency="low")
+    print(f"archive={archive}")
+    print(f"sha256={archive_sha}")
+    print(f"files={len(file_hashes)} dirs={dir_count} symlinks={link_count} size={size_str}")
+    return 0
+
+
+def validate_member_name(name):
+    if not name or name.startswith("/") or name.startswith("\\"):
+        return False
+    parts = Path(name).parts
+    if any(part in ("..", "") for part in parts):
+        return False
+    return name == "MANIFEST.json" or (len(parts) >= 2 and parts[0] == "home")
+
+
+def verify_archive(archive_path):
+    """Verify archive sidecar checksum, tar structure, path safety, and per-file SHA-256."""
+    archive = Path(archive_path)
+    if not archive.is_file():
+        return False, f"archive not found: {archive}", None
+
+    sidecar = archive.parent / f"{archive.name}.sha256"
+    if sidecar.is_file():
+        expected = sidecar.read_text(encoding="utf-8").strip().split()[0]
+        actual = sha256_file(archive)
+        if actual != expected:
+            return False, f"sidecar sha256 mismatch (expected {expected[:12]}, got {actual[:12]})", None
+
+    manifest = None
+    seen_files = {}
+    try:
+        with tarfile.open(archive, "r:*") as tf:
+            for member in tf.getmembers():
+                if not validate_member_name(member.name):
+                    return False, f"unsafe member path in archive: {member.name!r}", None
+                if member.name == "MANIFEST.json":
+                    f = tf.extractfile(member)
+                    if f is None:
+                        return False, "MANIFEST.json is not a regular file", None
+                    manifest = json.loads(f.read().decode("utf-8"))
+                elif member.isfile():
+                    f = tf.extractfile(member)
+                    if f is None:
+                        return False, f"cannot read file member: {member.name}", None
+                    seen_files[member.name] = sha256_stream(f)
+                elif member.islnk():
+                    return False, f"hardlink member rejected (proot safety): {member.name}", None
+                elif member.isdev() or member.isfifo():
+                    return False, f"special device/fifo rejected: {member.name}", None
+    except (tarfile.TarError, OSError, ValueError) as exc:
+        return False, f"corrupt archive: {exc}", None
+
+    if not isinstance(manifest, dict) or manifest.get("format") != FORMAT_VERSION:
+        return False, "missing or unsupported MANIFEST.json", None
+    expected_files = manifest.get("files")
+    if not isinstance(expected_files, dict):
+        return False, "invalid files table in MANIFEST.json", None
+    if set(seen_files) != set(expected_files):
+        return False, f"file set mismatch (manifest={len(expected_files)}, archive={len(seen_files)})", None
+    for name, meta in expected_files.items():
+        if seen_files[name] != meta.get("sha256"):
+            return False, f"checksum mismatch for {name}", None
+    return True, "ok", manifest
+
+
+def cmd_verify(args):
+    ok, msg, manifest = verify_archive(args.archive)
+    if not ok:
+        print(f"VERIFY FAIL: {msg}", file=sys.stderr)
+        return 1
+    print(f"VERIFY PASS: {manifest['file_count']} files, {manifest['symlink_count']} symlinks "
+          f"(created {manifest['created_utc']}, omarchy {manifest['omarchy_version']})")
+    return 0
+
+
+def cmd_restore(args):
+    ok, msg, manifest = verify_archive(args.archive)
+    if not ok:
+        notify("Restore aborted", f"Archive verification failed: {msg}")
+        print(f"omdroid-backup: refusing to restore invalid archive: {msg}", file=sys.stderr)
+        return 1
+
+    if args.in_place:
+        target = HOME.resolve()
+        if not args.no_prebackup:
+            pre_dest = Path(args.dest) if args.dest else DEFAULT_DEST
+            if pre_dest.exists() or PHONE.exists():
+                pre_args = argparse.Namespace(dest=str(pre_dest), include_projects=False,
+                                              include=None, name="pre-restore")
+                cmd_create(pre_args)
+    else:
+        target = Path(args.target).resolve()
+        target.mkdir(parents=True, exist_ok=True)
+
+    restored_files = 0
+    restored_links = 0
+    with tarfile.open(args.archive, "r:*") as tf:
+        members = tf.getmembers()
+        # Directories first so parent modes do not block child creation.
+        dir_modes = []
+        for member in members:
+            if member.name == "MANIFEST.json":
+                continue
+            rel = Path(*Path(member.name).parts[1:])
+            dst = (target / rel)
+            if target != dst and target not in dst.parents:
+                print(f"omdroid-backup: path escape blocked: {member.name}", file=sys.stderr)
+                return 1
+            if member.isdir():
+                dst.mkdir(parents=True, exist_ok=True)
+                dir_modes.append((dst, member.mode & 0o777))
+            elif member.issym():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.exists() or dst.is_symlink():
+                    if dst.is_dir() and not dst.is_symlink():
+                        shutil.rmtree(dst)
+                    else:
+                        dst.unlink()
+                os.symlink(member.linkname, dst)
+                restored_links += 1
+            elif member.isfile():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                tmp = dst.parent / f".{dst.name}.restore.{os.getpid()}"
+                try:
+                    src_f = tf.extractfile(member)
+                    assert src_f is not None
+                    with open(tmp, "wb") as out_f:
+                        shutil.copyfileobj(src_f, out_f, length=262144)
+                    os.chmod(tmp, member.mode & 0o777)
+                    os.replace(tmp, dst)
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    raise
+                restored_files += 1
+        # Apply saved directory modes deepest-first (so 0700 on ~/.ssh is restored accurately).
+        for dpath, mode in sorted(dir_modes, key=lambda pair: len(pair[0].parts), reverse=True):
+            try:
+                os.chmod(dpath, mode)
+            except OSError:
+                pass
+
+    notify("Workspace restored", f"{restored_files} files, {restored_links} symlinks -> {target}", urgency="low")
+    print(f"RESTORE OK: {restored_files} files, {restored_links} symlinks -> {target}")
+    return 0
+
+
+def list_archives(dest):
+    if not dest.is_dir():
+        return []
+    items = []
+    for p in sorted(dest.glob("omdroid-backup-*.tar.gz"), reverse=True):
+        try:
+            st = p.stat()
+            items.append({"path": p, "name": p.name, "size": st.st_size, "mtime": st.st_mtime})
+        except OSError:
+            pass
+    return items
+
+
+def cmd_list(args):
+    dest = Path(args.dest) if args.dest else DEFAULT_DEST
+    items = list_archives(dest)
+    if args.json:
+        print(json.dumps([{"name": i["name"], "path": str(i["path"]), "size": i["size"]} for i in items], indent=2))
+        return 0
+    if not items:
+        print(f"No backups in {dest}")
+        return 0
+    for i in items:
+        print(f"{fmt_size(i['size']):>7s}  {i['name']}")
+    return 0
+
+
+def cmd_prune(args):
+    dest = Path(args.dest) if args.dest else DEFAULT_DEST
+    items = list_archives(dest)
+    keep = max(1, int(args.keep))
+    removed = 0
+    for item in items[keep:]:
+        item["path"].unlink(missing_ok=True)
+        (dest / f"{item['name']}.sha256").unlink(missing_ok=True)
+        removed += 1
+    print(f"Pruned {removed} old backup(s), kept {min(len(items), keep)} in {dest}")
+    return 0
+
+
+def cmd_menu(args):
+    dest = Path(args.dest) if args.dest else DEFAULT_DEST
+    choices = [
+        "Backup settings & configs to ~/Phone",
+        "Backup settings + ~/Projects & ~/Documents to ~/Phone",
+        "Verify latest backup",
+        "List backups",
+    ]
+    chosen = None
+    if shutil.which("omarchy-menu-select"):
+        r = subprocess.run(["omarchy-menu-select", "Workspace Backup", *choices],
+                           capture_output=True, text=True, check=False)
+        if r.returncode == 0:
+            chosen = r.stdout.strip()
+    elif sys.stdin.isatty() and shutil.which("fzf"):
+        r = subprocess.run(["fzf", "--prompt", "Backup > ", "--reverse"],
+                           input="\n".join(choices), capture_output=True, text=True, check=False)
+        if r.returncode == 0:
+            chosen = r.stdout.strip()
+    else:
+        chosen = choices[0]
+
+    if chosen == choices[0]:
+        return cmd_create(argparse.Namespace(dest=str(dest), include_projects=False, include=None, name=None))
+    if chosen == choices[1]:
+        return cmd_create(argparse.Namespace(dest=str(dest), include_projects=True, include=None, name="full"))
+    if chosen == choices[2]:
+        items = list_archives(dest)
+        if not items:
+            notify("No backups found", f"No backups exist in {dest}")
+            return 1
+        ok, msg, manifest = verify_archive(items[0]["path"])
+        if ok:
+            notify("Backup verified", f"{items[0]['name']}: {manifest['file_count']} files OK", urgency="low")
+            return 0
+        notify("Backup corrupt!", f"{items[0]['name']}: {msg}")
+        return 1
+    if chosen == choices[3]:
+        items = list_archives(dest)
+        body = "\n".join(f"{i['name']} ({fmt_size(i['size'])})" for i in items[:5]) if items else f"None in {dest}"
+        notify("Workspace backups", body, urgency="low")
+        return 0
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Portable workspace backup & restore for Omdroid.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_cr = sub.add_parser("create", help="Create a verified workspace backup archive")
+    p_cr.add_argument("--dest", help="Backup destination directory")
+    p_cr.add_argument("--include", action="append", help="Extra home-relative path to include")
+    p_cr.add_argument("--include-projects", action="store_true", help="Also include ~/Projects and ~/Documents")
+    p_cr.add_argument("--name", help="Optional tag appended to archive filename")
+
+    p_ls = sub.add_parser("list", help="List available backups")
+    p_ls.add_argument("--dest")
+    p_ls.add_argument("--json", action="store_true")
+
+    p_vr = sub.add_parser("verify", help="Verify archive integrity and per-file SHA-256 checksums")
+    p_vr.add_argument("archive")
+
+    p_rs = sub.add_parser("restore", help="Restore a verified backup archive")
+    p_rs.add_argument("archive")
+    grp = p_rs.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--target", help="Restore into a target directory (safe for testing)")
+    grp.add_argument("--in-place", action="store_true", help="Restore directly into $HOME")
+    p_rs.add_argument("--dest", help="Pre-restore backup destination")
+    p_rs.add_argument("--no-prebackup", action="store_true")
+
+    p_pr = sub.add_parser("prune", help="Keep only the newest N backups")
+    p_pr.add_argument("--dest")
+    p_pr.add_argument("--keep", type=int, default=5)
+
+    p_mn = sub.add_parser("menu", help="Interactive backup picker")
+    p_mn.add_argument("--dest")
+
+    args = ap.parse_args(argv)
+    return {
+        "create": cmd_create,
+        "list": cmd_list,
+        "verify": cmd_verify,
+        "restore": cmd_restore,
+        "prune": cmd_prune,
+        "menu": cmd_menu,
+    }[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

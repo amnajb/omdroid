@@ -64,3 +64,9 @@ The gaming port lives in the overlay (`rootfs/overlay/etc/phoshdroid/gaming/`, d
   Wayland GPU + `wlshm` fallback, touch-scaled OSC, resume-on-quit, Unicode library browser across
   `~/Videos`, `~/Music`, `~/Phone/Movies`, `~/Phone/Music`, `~/Phone/Download`, and `.desktop` /
   `video/*` MIME defaults). See `media/README.md`.
+
+## backup/
+- `omdroid-backup` — snapshots guest dotfiles, SSH/agent keys, Hyprland/Omarchy config, and project
+  trees into `~/Phone/Backups/Omdroid/` (which survives an APK uninstall or signing switch) with a
+  per-file SHA-256 manifest, safe staged restore, path-traversal rejection, and pruning. Wired to
+  `System → Workspace Backup` (`system.snapshots`). See `backup/README.md`.
