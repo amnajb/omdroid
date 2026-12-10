@@ -626,7 +626,8 @@ Item {
     readonly property string status: "History"
     function toggle() {
       root.dismiss()
-      Quickshell.execDetached(["omarchy-shell", "shell", "summon", "omarchy.clipboard", "{}"])
+      if (android.hosted) Quickshell.execDetached(["omdroid-cliphist", "pick"])
+      else Quickshell.execDetached(["omarchy-shell", "shell", "summon", "omarchy.clipboard", "{}"])
     }
   }
 

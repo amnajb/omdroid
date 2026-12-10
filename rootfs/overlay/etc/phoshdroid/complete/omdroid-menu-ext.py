@@ -106,6 +106,10 @@ ENTRIES = [
         "Opens Android display settings (hyprsunset is unavailable under proot)",
     )),
     ("trigger.toggle.nightlight-off", hidden("Nightlight Off")),
+    ("trigger.clipboard-history", row(
+        "\U000f0147", "Clipboard History", "omdroid-cliphist pick",
+        "Search and re-copy recent guest and Android clipboard text or images",
+    )),
 
     # --- Trigger > Capture (keep screenshot/screenrecord/text/qr intact) --------------
     ("trigger.capture.color", run_or_explain_row(

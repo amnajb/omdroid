@@ -133,6 +133,10 @@ def main():
     check("setup.security: fingerprint/fido2/docker/secure-boot hidden",
           all(k not in sec for k in ("setup.security.fingerprint", "setup.security.fido2", "setup.security.sudoless-docker", "setup.security.secure-boot")),
           str(list(sec)))
+    trig = {r["id"]: r for r in visible_rows(a.omarchy, user, tmp, "trigger")}
+    check("trigger: Clipboard History routes to omdroid-cliphist pick",
+          trig.get("trigger.clipboard-history", {}).get("action") == "omdroid-cliphist pick",
+          str(trig.get("trigger.clipboard-history")))
 
     once = open(user).read()
     ext("apply", user)

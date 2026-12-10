@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+"""Lightweight proot-friendly clipboard history for Omdroid.
+
+Stores bounded UTF-8 text and PNG image history in ~/.local/state/omdroid/cliphist.json
+(mode 0600) fed directly by omdroid-clipboard.py with zero extra polling daemons or
+background wakeups. Works identically on both Omarchy 4.0-alpha and 4.6.
+
+Usage:
+    omdroid-cliphist [pick] [--fzf]
+    omdroid-cliphist list [--json] [--limit N]
+    omdroid-cliphist add [--source manual] [--png] [TEXT]
+    omdroid-cliphist copy <id_or_index>
+    omdroid-cliphist delete <id_or_index>
+    omdroid-cliphist clear
+    omdroid-cliphist status
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+SCHEMA_VERSION = 1
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+DEFAULT_MAX_ENTRIES = 100
+DEFAULT_MAX_IMAGES = 16
+MAX_TEXT_BYTES = 262144        # 256 KiB per history text item
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
+ICON_TEXT = "\U000f014d"       # 󰅍
+ICON_IMAGE = "\U000f02e9"      # 󰋩
+ICON_CLEAR = "\U000f01b4"      # 󰆴
+
+
+def state_dir():
+    base = os.environ.get("XDG_STATE_HOME")
+    if base:
+        return Path(base) / "omdroid"
+    return Path.home() / ".local" / "state" / "omdroid"
+
+
+def history_file():
+    override = os.environ.get("OMDROID_CLIPHIST_FILE")
+    if override:
+        return Path(override)
+    return state_dir() / "cliphist.json"
+
+
+def image_dir():
+    return history_file().parent / "cliphist-images"
+
+
+def max_entries():
+    try:
+        return max(1, int(os.environ.get("OMDROID_CLIPHIST_MAX", str(DEFAULT_MAX_ENTRIES))))
+    except ValueError:
+        return DEFAULT_MAX_ENTRIES
+
+
+def max_images():
+    try:
+        return max(1, int(os.environ.get("OMDROID_CLIPHIST_MAX_IMAGES", str(DEFAULT_MAX_IMAGES))))
+    except ValueError:
+        return DEFAULT_MAX_IMAGES
+
+
+def notify(title, body="", urgency="normal"):
+    if shutil.which("omarchy-notification-send"):
+        cmd = ["omarchy-notification-send", "--app-name", "Clipboard", "-u", urgency, title]
+        if body:
+            cmd.append(body)
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    elif shutil.which("notify-send"):
+        cmd = ["notify-send", "-a", "Clipboard", "-u", urgency, "--", title]
+        if body:
+            cmd.append(body)
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def fmt_size(num):
+    val = float(num)
+    for unit in ("B", "KB", "MB"):
+        if val < 1024 or unit == "MB":
+            return f"{val:.0f}{unit}" if unit in ("B", "KB") else f"{val:.1f}{unit}"
+        val /= 1024.0
+    return f"{val:.1f}MB"
+
+
+def fmt_age(ts, now=None):
+    if now is None:
+        now = time.time()
+    delta = max(0, int(now - float(ts or 0)))
+    if delta < 60:
+        return f"{delta}s ago"
+    if delta < 3600:
+        return f"{delta // 60}m ago"
+    if delta < 86400:
+        return f"{delta // 3600}h ago"
+    return f"{delta // 86400}d ago"
+
+
+def make_text_preview(text, limit=72):
+    collapsed = " ".join(text.replace("\t", " ").splitlines()).strip()
+    if len(collapsed) > limit:
+        return collapsed[: limit - 1] + "…"
+    return collapsed or "(whitespace)"
+
+
+def _ensure_private_dir(path):
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _locked_update(mutator):
+    hfile = history_file()
+    _ensure_private_dir(hfile.parent)
+    lock_path = hfile.parent / ".cliphist.lock"
+    with open(lock_path, "a+") as lock_fh:
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            data = _read_unlocked(hfile)
+            result = mutator(data)
+            _prune_and_gc(data)
+            _write_unlocked(hfile, data)
+            return result
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _read_unlocked(hfile):
+    if not hfile.is_file():
+        return {"version": SCHEMA_VERSION, "entries": []}
+    try:
+        raw = json.loads(hfile.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"version": SCHEMA_VERSION, "entries": []}
+    if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
+        return {"version": SCHEMA_VERSION, "entries": []}
+    entries = [e for e in raw["entries"] if isinstance(e, dict) and e.get("id") and e.get("kind")]
+    return {"version": SCHEMA_VERSION, "entries": entries}
+
+
+def _write_unlocked(hfile, data):
+    fd, tmp_name = tempfile.mkstemp(prefix=".cliphist-", dir=hfile.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp_name, hfile)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _prune_and_gc(data):
+    entries = data["entries"]
+    # Cap image entries first so disk usage stays bounded.
+    img_limit = max_images()
+    img_count = 0
+    filtered = []
+    for e in entries:
+        if e.get("kind") == "image/png":
+            img_count += 1
+            if img_count > img_limit:
+                continue
+        filtered.append(e)
+    entries = filtered[: max_entries()]
+    data["entries"] = entries
+
+    # Garbage-collect unreferenced PNG files in cliphist-images/.
+    idir = image_dir()
+    if idir.is_dir():
+        keep = {
+            Path(e["path"]).name
+            for e in entries
+            if e.get("kind") == "image/png" and e.get("path")
+        }
+        try:
+            for child in idir.iterdir():
+                if child.is_file() and child.name not in keep:
+                    try:
+                        child.unlink()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+
+def load_entries():
+    hfile = history_file()
+    if not hfile.is_file():
+        return []
+    return _read_unlocked(hfile)["entries"]
+
+
+def record_text(text, source="guest"):
+    """Record a UTF-8 text clipboard item. Returns the entry dict or None if skipped."""
+    if os.environ.get("OMDROID_CLIPHIST", "1") == "0":
+        return None
+    if not isinstance(text, str) or not text.strip():
+        return None
+    raw = text.encode("utf-8")
+    if len(raw) > MAX_TEXT_BYTES:
+        return None
+    digest = hashlib.sha256(raw).hexdigest()
+    eid = digest[:12]
+    entry = {
+        "id": eid,
+        "kind": "text",
+        "text": text,
+        "preview": make_text_preview(text),
+        "chars": len(text),
+        "lines": text.count("\n") + 1,
+        "source": source,
+        "ts": int(time.time()),
+    }
+
+    def mutate(data):
+        data["entries"] = [e for e in data["entries"] if e.get("id") != eid]
+        data["entries"].insert(0, entry)
+        return entry
+
+    return _locked_update(mutate)
+
+
+def record_image(png_bytes, digest=None, source="guest"):
+    """Record a PNG clipboard image. Returns the entry dict or None if skipped."""
+    if os.environ.get("OMDROID_CLIPHIST", "1") == "0":
+        return None
+    if not isinstance(png_bytes, (bytes, bytearray)) or not png_bytes.startswith(PNG_MAGIC):
+        return None
+    if len(png_bytes) > MAX_IMAGE_BYTES:
+        return None
+    if not digest:
+        digest = hashlib.sha256(png_bytes).hexdigest()
+    eid = digest[:12]
+    idir = image_dir()
+    _ensure_private_dir(idir)
+    img_path = idir / f"{digest}.png"
+    if not img_path.is_file():
+        fd, tmp_name = tempfile.mkstemp(prefix=".img-", dir=idir)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(png_bytes)
+            os.replace(tmp_name, img_path)
+        finally:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+    entry = {
+        "id": eid,
+        "kind": "image/png",
+        "path": str(img_path),
+        "bytes": len(png_bytes),
+        "preview": f"Image (PNG, {fmt_size(len(png_bytes))})",
+        "source": source,
+        "ts": int(time.time()),
+    }
+
+    def mutate(data):
+        data["entries"] = [e for e in data["entries"] if e.get("id") != eid]
+        data["entries"].insert(0, entry)
+        return entry
+
+    return _locked_update(mutate)
+
+
+def clear_history():
+    def mutate(data):
+        count = len(data["entries"])
+        data["entries"] = []
+        return count
+
+    return _locked_update(mutate)
+
+
+def delete_entry(selector):
+    def mutate(data):
+        entries = data["entries"]
+        idx = _resolve_index(entries, selector)
+        if idx is None:
+            return None
+        return entries.pop(idx)
+
+    return _locked_update(mutate)
+
+
+def _resolve_index(entries, selector):
+    if selector is None:
+        return None
+    sel = str(selector).strip()
+    if not sel:
+        return None
+    if sel.isdigit():
+        idx = int(sel) - 1
+        if 0 <= idx < len(entries):
+            return idx
+    for i, e in enumerate(entries):
+        if e.get("id", "").startswith(sel):
+            return i
+    return None
+
+
+def _pick_wayland_display():
+    """Prefer Hyprland's socket (wayland-1) over cage's (wayland-omarchy)."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.isdir(runtime):
+        socks = sorted(
+            [
+                name
+                for name in os.listdir(runtime)
+                if name.startswith("wayland-") and not name.endswith(".lock")
+            ],
+            reverse=True,
+        )
+        for name in socks:
+            if name != "wayland-omarchy":
+                return name
+        if socks:
+            return socks[0]
+    return os.environ.get("WAYLAND_DISPLAY")
+
+
+def copy_entry_to_clipboard(entry):
+    if not shutil.which("wl-copy"):
+        print("omdroid-cliphist: wl-copy not found in PATH", file=sys.stderr)
+        return False
+    env = dict(os.environ)
+    wd = _pick_wayland_display()
+    if wd:
+        env["WAYLAND_DISPLAY"] = wd
+    kind = entry.get("kind")
+    if kind == "image/png":
+        img_path = Path(entry.get("path", ""))
+        if not img_path.is_file():
+            print(f"omdroid-cliphist: cached image missing: {img_path}", file=sys.stderr)
+            return False
+        payload = img_path.read_bytes()
+        cmd = ["wl-copy", "--type", "image/png"]
+    else:
+        payload = str(entry.get("text", "")).encode("utf-8")
+        cmd = ["wl-copy"]
+    try:
+        # wl-copy forks a background owner process and closes stdin quickly;
+        # wait briefly for the front process without holding pipes open.
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        assert proc.stdin is not None
+        proc.stdin.write(payload)
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            pass
+    except OSError as exc:
+        print(f"omdroid-cliphist: wl-copy failed: {exc}", file=sys.stderr)
+        return False
+    # Bump the chosen entry to the top.
+    if kind == "image/png":
+        record_image(payload, source=entry.get("source", "guest"))
+    else:
+        record_text(entry.get("text", ""), source=entry.get("source", "guest"))
+    return True
+
+
+def _pick_with_menu(entries, use_fzf=False):
+    now = time.time()
+    rows = []
+    by_id = {}
+    by_label = {}
+    for idx, e in enumerate(entries, start=1):
+        eid = e["id"]
+        icon = ICON_IMAGE if e.get("kind") == "image/png" else ICON_TEXT
+        preview = e.get("preview") or make_text_preview(str(e.get("text", "")))
+        age = fmt_age(e.get("ts", 0), now=now)
+        src = e.get("source", "guest")
+        if e.get("kind") == "image/png":
+            detail = f"{eid} · {age} · {src}"
+        else:
+            chars = e.get("chars", len(str(e.get("text", ""))))
+            detail = f"{eid} · {chars}ch · {age} · {src}"
+        rows.append((eid, f"{icon}\t{preview}\t{detail}", f"{idx:>3}  {preview}  [{detail}]"))
+        by_id[eid] = e
+        by_label.setdefault(preview, e)
+
+    clear_row = ("__clear__", f"{ICON_CLEAR}\tClear clipboard history\t__clear__", "  *  Clear clipboard history  [__clear__]")
+    rows.append(clear_row)
+
+    if not use_fzf and shutil.which("omarchy-menu-select"):
+        options = [r[1] for r in rows]
+        proc = subprocess.run(
+            ["omarchy-menu-select", "Clipboard History", *options],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        chosen = proc.stdout.strip()
+        if "__clear__" in chosen or chosen.startswith("Clear clipboard history"):
+            return "__clear__"
+        if "\t" in chosen:
+            _, sub = chosen.split("\t", 1)
+            token = sub.split("·", 1)[0].strip()
+            if token in by_id:
+                return by_id[token]
+        return by_label.get(chosen)
+
+    if shutil.which("fzf"):
+        lines = "\n".join(r[2] for r in rows) + "\n"
+        proc = subprocess.run(
+            ["fzf", "--prompt", "Clipboard> ", "--height=60%", "--reverse"],
+            input=lines,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        chosen = proc.stdout.strip()
+        if "[__clear__]" in chosen:
+            return "__clear__"
+        if "[" in chosen:
+            bracket = chosen.rsplit("[", 1)[1].rstrip("]")
+            token = bracket.split("·", 1)[0].strip()
+            if token in by_id:
+                return by_id[token]
+    return None
+
+
+def cmd_pick(args):
+    entries = load_entries()
+    if not entries:
+        notify("Clipboard history is empty", "Copy text or an image on the tablet or Android first.")
+        print("omdroid-cliphist: history is empty")
+        return 0
+    picked = _pick_with_menu(entries, use_fzf=args.fzf)
+    if picked is None:
+        return 0
+    if picked == "__clear__":
+        count = clear_history()
+        notify("Clipboard history cleared", f"Removed {count} item(s).")
+        return 0
+    if not copy_entry_to_clipboard(picked):
+        notify("Clipboard copy failed", "Could not run wl-copy.", urgency="critical")
+        return 1
+    notify("Copied to clipboard", picked.get("preview", ""))
+    return 0
+
+
+def cmd_list(args):
+    entries = load_entries()
+    if args.limit and args.limit > 0:
+        entries = entries[: args.limit]
+    if args.json:
+        print(json.dumps(entries, ensure_ascii=False, indent=2))
+        return 0
+    if not entries:
+        print("Clipboard history is empty.")
+        return 0
+    now = time.time()
+    for idx, e in enumerate(entries, start=1):
+        age = fmt_age(e.get("ts", 0), now=now)
+        src = e.get("source", "guest")
+        print(f"{idx:>3}  {e['id']}  {age:<8}  {src:<7}  {e.get('preview', '')}")
+    return 0
+
+
+def cmd_add(args):
+    if args.png:
+        raw = sys.stdin.buffer.read()
+        entry = record_image(raw, source=args.source)
+    else:
+        if args.text:
+            text = " ".join(args.text)
+        else:
+            text = sys.stdin.read()
+        entry = record_text(text, source=args.source)
+    if entry is None:
+        return 1
+    print(entry["id"])
+    return 0
+
+
+def cmd_copy(args):
+    entries = load_entries()
+    idx = _resolve_index(entries, args.selector)
+    if idx is None:
+        print(f"omdroid-cliphist: no entry matching '{args.selector}'", file=sys.stderr)
+        return 1
+    if not copy_entry_to_clipboard(entries[idx]):
+        return 1
+    print(entries[idx]["id"])
+    return 0
+
+
+def cmd_delete(args):
+    removed = delete_entry(args.selector)
+    if removed is None:
+        print(f"omdroid-cliphist: no entry matching '{args.selector}'", file=sys.stderr)
+        return 1
+    print(removed["id"])
+    return 0
+
+
+def cmd_clear(_args):
+    count = clear_history()
+    print(f"Cleared {count} clipboard history item(s).")
+    return 0
+
+
+def cmd_status(_args):
+    entries = load_entries()
+    texts = sum(1 for e in entries if e.get("kind") == "text")
+    images = sum(1 for e in entries if e.get("kind") == "image/png")
+    print(f"file:   {history_file()}")
+    print(f"items:  {len(entries)} ({texts} text, {images} image; max {max_entries()})")
+    if entries:
+        print(f"latest: [{entries[0]['id']}] {entries[0].get('preview', '')}")
+    return 0
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="omdroid-cliphist", description="Omdroid clipboard history")
+    sub = p.add_subparsers(dest="cmd")
+
+    p_pick = sub.add_parser("pick", help="Open searchable clipboard history picker")
+    p_pick.add_argument("--fzf", action="store_true", help="Force terminal fzf picker")
+    p_pick.set_defaults(func=cmd_pick)
+
+    p_list = sub.add_parser("list", help="List clipboard history entries")
+    p_list.add_argument("--json", action="store_true", help="Output JSON array")
+    p_list.add_argument("--limit", type=int, default=0, help="Show at most N entries")
+    p_list.set_defaults(func=cmd_list)
+
+    p_add = sub.add_parser("add", help="Record text (or --png on stdin) into history")
+    p_add.add_argument("--source", default="manual", help="Origin tag (guest, android, manual)")
+    p_add.add_argument("--png", action="store_true", help="Read PNG bytes from stdin")
+    p_add.add_argument("text", nargs="*", help="Text to record (reads stdin if omitted)")
+    p_add.set_defaults(func=cmd_add)
+
+    p_copy = sub.add_parser("copy", help="Copy an entry back to the Wayland clipboard")
+    p_copy.add_argument("selector", help="1-based index or ID prefix")
+    p_copy.set_defaults(func=cmd_copy)
+
+    p_del = sub.add_parser("delete", help="Remove one entry from history")
+    p_del.add_argument("selector", help="1-based index or ID prefix")
+    p_del.set_defaults(func=cmd_delete)
+
+    p_clr = sub.add_parser("clear", help="Clear all clipboard history and cached images")
+    p_clr.set_defaults(func=cmd_clear)
+
+    p_st = sub.add_parser("status", help="Show history count and storage path")
+    p_st.set_defaults(func=cmd_status)
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "cmd", None):
+        args = parser.parse_args(["pick"])
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

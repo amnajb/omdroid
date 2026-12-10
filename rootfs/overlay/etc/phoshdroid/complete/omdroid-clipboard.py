@@ -29,6 +29,8 @@ complete hook reads it).
 """
 import ctypes
 import hashlib
+import importlib.machinery
+import importlib.util
 import os
 import select
 import subprocess
@@ -60,6 +62,53 @@ def say(msg):
 def debug(msg):
     if VERBOSE:
         say(msg)
+
+
+_CLIPHIST_MOD = False  # False = unloaded, None = unavailable, module = loaded
+
+
+def _load_cliphist():
+    global _CLIPHIST_MOD
+    if _CLIPHIST_MOD is not False:
+        return _CLIPHIST_MOD
+    if os.environ.get("OMDROID_CLIPHIST", "1") == "0":
+        _CLIPHIST_MOD = None
+        return None
+    here = os.path.dirname(os.path.realpath(__file__))
+    candidates = [
+        os.environ.get("OMDROID_CLIPHIST_BIN", ""),
+        os.path.join(here, "bin", "omdroid-cliphist"),
+        "/etc/phoshdroid/complete/bin/omdroid-cliphist",
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            try:
+                loader = importlib.machinery.SourceFileLoader("omdroid_cliphist", path)
+                spec = importlib.util.spec_from_loader("omdroid_cliphist", loader)
+                if spec is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    loader.exec_module(mod)
+                    _CLIPHIST_MOD = mod
+                    return mod
+            except Exception as exc:  # noqa: BLE001 - history must never break the bridge
+                say("cliphist load failed: %s" % exc)
+                break
+    _CLIPHIST_MOD = None
+    return None
+
+
+def record_history(kind, payload, digest=None, source="guest"):
+    """Append a clipboard event to omdroid-cliphist in-process (zero forks/wakeups)."""
+    mod = _load_cliphist()
+    if mod is None:
+        return
+    try:
+        if kind == "image/png":
+            mod.record_image(payload, digest=digest, source=source)
+        elif kind == "text":
+            mod.record_text(payload, source=source)
+    except Exception as exc:  # noqa: BLE001
+        debug("cliphist record failed: %s" % exc)
 
 
 # --- Xlib through ctypes -----------------------------------------------------------
@@ -291,6 +340,7 @@ class Bridge:
         self.last_text = text
         self.last_set_on_x = text
         self.last_image_hash = None
+        record_history("text", text, source="android")
         say("x -> wayland: %d chars" % len(text))
 
     def to_wayland_image(self, png_bytes):
@@ -305,6 +355,7 @@ class Bridge:
         self.last_set_image = png_bytes
         self.last_set_image_hash = digest
         self.last_text = None
+        record_history("image/png", png_bytes, digest=digest, source="android")
         say("x -> wayland: image/png %d bytes" % len(png_bytes))
 
     def handle_selection_notify(self):
@@ -338,6 +389,7 @@ class Bridge:
         self.current_x_kind = "text"
         x11.XSetSelectionOwner(self.dpy, self.a_clipboard, self.window, CurrentTime)
         x11.XFlush(self.dpy)
+        record_history("text", text, source="guest")
         say("wayland -> x: %d chars" % len(text))
 
     def own_image_selection(self, png_bytes, digest):
@@ -348,6 +400,7 @@ class Bridge:
         self.current_x_kind = "image/png"
         x11.XSetSelectionOwner(self.dpy, self.a_clipboard, self.window, CurrentTime)
         x11.XFlush(self.dpy)
+        record_history("image/png", png_bytes, digest=digest, source="guest")
         say("wayland -> x: image/png %d bytes" % len(png_bytes))
 
     def to_x(self, item):
