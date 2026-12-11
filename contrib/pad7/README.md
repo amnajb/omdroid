@@ -20,6 +20,9 @@ guest or reversible on the Android side.
   `AAudioStream_close` deadlock).
 - `omdroid-open-android` — copies an `http(s)` URL onto the bridged clipboard and hands focus
   to Android (handy for hardware-decoded YouTube or Android-native apps).
+- `omdroid-ui-pin` — pins Omdroid's UI mode (`desktop`, `mobile`, `auto`, `toggle`, `status`) via
+  `~/.config/omdroid/ui-pin` so Bluetooth keyboard/mouse sleep cannot trigger fake mobile-mode
+  switches or hide the pointer.
 
 ## boxes/
 `boxes` — multi-session SSH to Linux boxes over Tailscale: Super+Shift+R picker (fzf, multi-select),

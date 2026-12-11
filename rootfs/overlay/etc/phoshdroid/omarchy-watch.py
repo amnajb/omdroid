@@ -99,6 +99,15 @@ def _env_positive(name, default):
     return value if value > 0 else default
 
 
+def _env_nonneg(name, default):
+    """A non-negative float from the environment, or `default` (0 disables)."""
+    try:
+        value = float(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
 HEARTBEAT = _env_positive("OMDROID_WATCH_HEARTBEAT", 2.0)  # steady-state query interval
 # Steady tick once the marker is written and nothing is settling. Each tick costs a few
 # proot-traced syscalls; at POLL (250 ms) this watcher was the busiest guest process at idle.
@@ -109,6 +118,10 @@ XEVENTS = os.environ.get("OMDROID_WATCH_XEVENTS", "1") != "0"  # wake early on X
 RELAYOUT = os.environ.get("OMDROID_WATCH_RELAYOUT", "1") != "0"  # soft relayout on stale layers
 LIVE_UI_SWITCH = os.environ.get("OMDROID_LIVE_UI_SWITCH", "1") != "0"  # keep quickshell alive on mode switch
 LIVE_SWITCH_SETTLE_S = _env_positive("OMDROID_LIVE_SWITCH_SETTLE", 3.5)
+# Wait this long before applying an automatic desktop -> mobile switch from the host file
+# (Bluetooth keyboards/mice sleep after idle and briefly drop out of Android's InputManager).
+# Explicit ~/.config/omdroid/ui-pin changes and mobile -> desktop switches apply immediately.
+UNDOCK_DEBOUNCE_S = _env_nonneg("OMDROID_UNDOCK_DEBOUNCE", 120.0)
 RELAYOUT_CAP = 2     # at most two soft nudges ("0x0" and "auto") per monitor size
 RELAYOUT_RETRY_S = 0.25  # wait between soft relayout attempts
 LAST_POS = ["auto"]  # last hl.monitor position applied; alternating forces a soft mismatch
@@ -589,6 +602,27 @@ def ui_mode(path=None, pin_path=None):
     guest started without the host writing either file behaves as before.
     """
     return read_mode(pin_path or UI_PIN) or read_mode(path or UI_FILE) or "mobile"
+
+
+def resolve_debounced_mode(last_ui, raw_mode, pinned, now, undock_since, debounce_s=None):
+    """Apply undock debounce to automatic desktop -> mobile transitions only.
+
+    Returns (effective_mode, next_undock_since, note) where `note` is an optional log
+    message on state transitions. Explicit ui-pin changes and mobile -> desktop switches
+    always happen immediately.
+    """
+    if debounce_s is None:
+        debounce_s = UNDOCK_DEBOUNCE_S
+    if pinned or debounce_s <= 0 or not (last_ui == "desktop" and raw_mode == "mobile"):
+        note = None
+        if undock_since is not None and raw_mode == "desktop":
+            note = "ui mode stayed desktop (transient undock cancelled after %.1fs)" % max(0.0, now - undock_since)
+        return raw_mode, None, note
+    if undock_since is None:
+        return last_ui, now, "ui mode desktop -> mobile pending (waiting %.0fs for BT sleep)" % debounce_s
+    if now - undock_since < debounce_s:
+        return last_ui, undock_since, None
+    return "mobile", None, None
 
 
 def configured_scale(path=None):
@@ -1072,6 +1106,7 @@ def main():
     last_query = 0.0
     hot_until = 0.0
     fast_until = 0.0
+    undock_since = None
     hypr_data = None
     while True:
         now = time.monotonic()
@@ -1110,7 +1145,13 @@ def main():
             log("ui-scale %s -> %s" % (last_want, want))
             last_want = want
             scale_fits = 0
-        mode = ui_mode()
+        pinned_mode = read_mode(UI_PIN)
+        raw_mode = pinned_mode or read_mode(UI_FILE) or "mobile"
+        mode, undock_since, undock_note = resolve_debounced_mode(
+            last_ui, raw_mode, pinned_mode is not None, now, undock_since
+        )
+        if undock_note:
+            log(undock_note)
         if mode != last_ui:
             log("ui mode %s -> %s, switching in place" % (last_ui, mode))
             log("ui switch: " + switch_ui(mode))

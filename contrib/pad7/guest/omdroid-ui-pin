@@ -1,0 +1,70 @@
+#!/bin/bash
+# omdroid-ui-pin — pin Omdroid's UI mode (desktop / mobile / auto) via ~/.config/omdroid/ui-pin.
+#
+# Pinning `desktop` prevents a sleeping Bluetooth keyboard or mouse from triggering
+# fake undocks into mobile (touch) mode and hiding the mouse pointer.
+#
+# Usage:
+#   omdroid-ui-pin status    show pin, host ui file, and effective mode
+#   omdroid-ui-pin desktop   lock in desktop mode (ignores BT keyboard/mouse sleep)
+#   omdroid-ui-pin mobile    lock in mobile (touch) mode
+#   omdroid-ui-pin auto      remove pin (follow Android dock/undock with BT debounce)
+#   omdroid-ui-pin toggle    flip between desktop and mobile
+set -euo pipefail
+
+CFG=${XDG_CONFIG_HOME:-$HOME/.config}/omdroid
+PIN=$CFG/ui-pin
+HOST=$CFG/ui
+
+read_mode() {
+  local v=""
+  [ -r "$1" ] && v=$(tr -d '[:space:]' < "$1" 2>/dev/null || true)
+  case "$v" in
+    desktop|mobile) printf '%s' "$v" ;;
+  esac
+}
+
+notify() {
+  if command -v omarchy-notification-send >/dev/null 2>&1; then
+    omarchy-notification-send --app-name Omdroid -u low "$1" "$2" >/dev/null 2>&1 || true
+  elif command -v notify-send >/dev/null 2>&1; then
+    notify-send -a Omdroid -u low -- "$1" "$2" >/dev/null 2>&1 || true
+  fi
+}
+
+cur_pin=$(read_mode "$PIN")
+cur_host=$(read_mode "$HOST")
+eff=${cur_pin:-${cur_host:-mobile}}
+
+case "${1:-status}" in
+  status)
+    printf 'pin:       %s\n' "${cur_pin:-auto (unpinned)}"
+    printf 'host:      %s\n' "${cur_host:-unset}"
+    printf 'effective: %s\n' "$eff"
+    ;;
+  desktop|mobile)
+    mkdir -p "$CFG"
+    printf '%s\n' "$1" > "$PIN"
+    printf 'UI mode pinned to %s (%s)\n' "$1" "$PIN"
+    notify "UI mode pinned: $1" "omarchy-watch will hold $1 mode (run 'omdroid-ui-pin auto' to undo)."
+    ;;
+  auto|clear|unpin)
+    rm -f "$PIN"
+    printf 'UI mode pin removed (auto; host=%s)\n' "${cur_host:-mobile}"
+    notify "UI mode: auto" "Following Android dock/undock (${cur_host:-mobile} now)."
+    ;;
+  toggle)
+    if [ "$eff" = "desktop" ]; then next=mobile; else next=desktop; fi
+    mkdir -p "$CFG"
+    printf '%s\n' "$next" > "$PIN"
+    printf 'UI mode pinned to %s\n' "$next"
+    notify "UI mode pinned: $next" "Run 'omdroid-ui-pin auto' to restore automatic switching."
+    ;;
+  -h|--help|help)
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+  *)
+    echo "usage: omdroid-ui-pin status|desktop|mobile|auto|toggle" >&2
+    exit 2
+    ;;
+esac

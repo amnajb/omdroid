@@ -108,6 +108,41 @@ class LiveUiSwitchTest(unittest.TestCase):
         self.assertIn("restart_shell", self.calls)
         self.assertIn("layers fit again", out)
 
+    def test_undock_debounce_absorbs_bt_sleep_but_allows_explicit_pin_and_dock(self):
+        # Transient desktop -> mobile from host (not pinned) is held for debounce_s.
+        mode, since, note = self.w.resolve_debounced_mode("desktop", "mobile", False, 100.0, None, 120.0)
+        self.assertEqual(mode, "desktop")
+        self.assertEqual(since, 100.0)
+        self.assertIn("pending", note)
+
+        # Still within 120s window: stays desktop.
+        mode, since, note = self.w.resolve_debounced_mode("desktop", "mobile", False, 160.0, since, 120.0)
+        self.assertEqual(mode, "desktop")
+        self.assertEqual(since, 100.0)
+        self.assertIsNone(note)
+
+        # BT mouse wakes up before 120s: cancels cleanly with zero switch!
+        mode, since, note = self.w.resolve_debounced_mode("desktop", "desktop", False, 175.0, since, 120.0)
+        self.assertEqual(mode, "desktop")
+        self.assertIsNone(since)
+        self.assertIn("cancelled", note)
+
+        # Continuous mobile past 120s: switches to mobile.
+        mode, since, _ = self.w.resolve_debounced_mode("desktop", "mobile", False, 200.0, None, 120.0)
+        mode, since, _ = self.w.resolve_debounced_mode("desktop", "mobile", False, 321.0, since, 120.0)
+        self.assertEqual(mode, "mobile")
+        self.assertIsNone(since)
+
+        # Explicit user pin to mobile switches IMMEDIATELY (no debounce).
+        mode, since, _ = self.w.resolve_debounced_mode("desktop", "mobile", True, 400.0, None, 120.0)
+        self.assertEqual(mode, "mobile")
+        self.assertIsNone(since)
+
+        # Docking (mobile -> desktop) always switches IMMEDIATELY.
+        mode, since, _ = self.w.resolve_debounced_mode("mobile", "desktop", False, 405.0, None, 120.0)
+        self.assertEqual(mode, "desktop")
+        self.assertIsNone(since)
+
 
 if __name__ == "__main__":
     unittest.main()
