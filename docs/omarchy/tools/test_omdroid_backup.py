@@ -23,6 +23,9 @@ class OmdroidBackupTest(unittest.TestCase):
         self.restore = self.tmp / "restored"
         (self.home / ".config/hypr").mkdir(parents=True)
         (self.home / ".config/gh").mkdir(parents=True)
+        (self.home / ".config/omchat-bridges").mkdir(parents=True)
+        (self.home / ".config/Google").mkdir(parents=True)
+        (self.home / ".config/claude-code").mkdir(parents=True)
         (self.home / ".config/chromium/Default").mkdir(parents=True)
         (self.home / ".config/Element").mkdir(parents=True)
         (self.home / ".local/state/omdroid").mkdir(parents=True)
@@ -35,6 +38,9 @@ class OmdroidBackupTest(unittest.TestCase):
         (self.home / ".bashrc").write_text("export FOO=bar\n")
         (self.home / ".config/hypr/bindings.lua").write_text("-- bindings\n")
         (self.home / ".config/gh/hosts.yml").write_text("github.com:\n  oauth_token: gho_secret\n")
+        (self.home / ".config/omchat-bridges/line-oa.env").write_text("LINE_SECRET=xyz\n")
+        (self.home / ".config/Google/oauth.json").write_text('{"refresh":"secret"}')
+        (self.home / ".config/claude-code/session.json").write_text('{"key":"secret"}')
         (self.home / ".config/chromium/Default/Login Data").write_bytes(b"SECRET-COOKIE")
         (self.home / ".config/Element/session.json").write_text('{"token":"matrix-secret"}')
         (self.home / ".local/state/omdroid/cliphist.json").write_text('{"entries":[{"text":"pw"}]}')
@@ -42,6 +48,8 @@ class OmdroidBackupTest(unittest.TestCase):
         key.write_text("PRIVATE-TEST-KEY\n")
         key.chmod(0o600)
         (self.home / "Projects/demo/.env").write_text("API_KEY=supersecret\n")
+        (self.home / "Projects/demo/service-credentials.json").write_text("{}\n")
+        (self.home / "Projects/demo/bot.token").write_text("secret\n")
         tool = self.home / ".local/bin/mytool"
         tool.write_text("#!/bin/sh\necho ok\n")
         tool.chmod(0o755)
@@ -89,10 +97,15 @@ class OmdroidBackupTest(unittest.TestCase):
         # Secrets, browser profiles, messenger logins, .env, cliphist, and Phone must NOT be in plaintext backup.
         self.assertFalse((self.restore / ".ssh/id_ed25519").exists())
         self.assertFalse((self.restore / ".config/gh/hosts.yml").exists())
+        self.assertFalse((self.restore / ".config/omchat-bridges/line-oa.env").exists())
+        self.assertFalse((self.restore / ".config/Google/oauth.json").exists())
+        self.assertFalse((self.restore / ".config/claude-code/session.json").exists())
         self.assertFalse((self.restore / ".config/chromium/Default/Login Data").exists())
         self.assertFalse((self.restore / ".config/Element/session.json").exists())
         self.assertFalse((self.restore / ".local/state/omdroid/cliphist.json").exists())
         self.assertFalse((self.restore / "Projects/demo/.env").exists())
+        self.assertFalse((self.restore / "Projects/demo/service-credentials.json").exists())
+        self.assertFalse((self.restore / "Projects/demo/bot.token").exists())
         self.assertFalse((self.restore / "Phone/should-not-backup.txt").exists())
 
     def test_include_secrets_requires_encrypt_and_encrypted_round_trip_works(self):

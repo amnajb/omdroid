@@ -151,6 +151,9 @@ SECRET_PREFIXES = (
     ".config/marqo",
     ".config/mq",
     ".config/gcloud",
+    ".config/Google",
+    ".config/omchat",
+    ".config/omchat-bridges",
     ".config/1Password",
     ".config/Bitwarden",
     ".config/tailscale",
@@ -166,11 +169,9 @@ SECRET_FILE_PATTERNS = (
     ".netrc",
     ".git-credentials",
     "hosts.yml",
-    "credentials",
-    "credentials.json",
+    "*credentials*",
     "auth.json",
-    "token",
-    "tokens.json",
+    "*token*",
     "cookies.sqlite",
     "Login Data",
     "Local State",
@@ -185,6 +186,7 @@ SECRET_FILE_PATTERNS = (
     "*.kdbx",
     ".env",
     ".env.*",
+    "*.env",
 )
 
 
@@ -245,9 +247,16 @@ def is_secret_path(rel_str):
     for prefix in SECRET_PREFIXES:
         if rel_str == prefix or rel_str.startswith(prefix + "/"):
             return True
+    # Also match case-insensitive claude* / omchat* directories under .config
+    parts = Path(rel_str).parts
+    if len(parts) >= 2 and parts[0] == ".config":
+        sub_low = parts[1].lower()
+        if sub_low.startswith("claude") or sub_low.startswith("omchat"):
+            return True
     name = Path(rel_str).name
+    name_low = name.lower()
     for pat in SECRET_FILE_PATTERNS:
-        if fnmatch.fnmatch(name, pat):
+        if fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(name_low, pat.lower()):
             return True
     return False
 
