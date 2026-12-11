@@ -65,9 +65,33 @@ setup_sessions_link() {
 
 seed_config() {
   if [ -e "$CONFIG_FILE" ]; then
-    say "keeping existing $CONFIG_FILE"
-    if ! grep -Eq '^[[:space:]]*manage_ssh_config[[:space:]]*=[[:space:]]*false' "$CONFIG_FILE"; then
-      say "note: for 'herdr --remote' under proot, add under [remote]: manage_ssh_config = false"
+    if grep -Eq '^[[:space:]]*manage_ssh_config[[:space:]]*=' "$CONFIG_FILE"; then
+      say "keeping existing $CONFIG_FILE (manage_ssh_config already set)"
+      return 0
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+      python3 - "$CONFIG_FILE" <<'PY'
+import re, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+text = p.read_text(encoding="utf-8")
+lines = text.splitlines(keepends=True)
+inserted = False
+for i, line in enumerate(lines):
+    if re.match(r"^\s*\[remote\]\s*(#.*)?$", line):
+        lines.insert(i + 1, "manage_ssh_config = false\n")
+        inserted = True
+        break
+if not inserted:
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    lines.append("\n[remote]\n# Proot cannot pass OpenSSH ControlMaster sockets.\nmanage_ssh_config = false\n")
+p.write_text("".join(lines), encoding="utf-8")
+PY
+      say "updated existing $CONFIG_FILE with [remote] manage_ssh_config = false"
+    else
+      printf '\n[remote]\nmanage_ssh_config = false\n' >> "$CONFIG_FILE"
+      say "appended [remote] manage_ssh_config = false to $CONFIG_FILE"
     fi
     return 0
   fi

@@ -36,9 +36,21 @@ BRIDGE = os.environ.get(
 )
 
 
-def find_pulseaudio():
+def _is_pulseaudio_argv(comm, argv):
+    """Match pulseaudio both directly and when Android launches it via /system/bin/linker64."""
+    if comm == "pulseaudio":
+        return True
+    for arg in argv:
+        if not arg or arg.startswith("-"):
+            continue
+        if Path(arg).name == "pulseaudio":
+            return True
+    return False
+
+
+def find_pulseaudio(proc_root=Path("/proc")):
     my_pid = os.getpid()
-    proc_root = Path("/proc")
+    proc_root = Path(proc_root)
     if not proc_root.is_dir():
         return []
     found = []
@@ -53,9 +65,11 @@ def find_pulseaudio():
             raw = (entry / "cmdline").read_bytes()
         except OSError:
             continue
-        cmdline = raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip()
-        if comm == "pulseaudio" or (cmdline and Path(cmdline.split()[0]).name == "pulseaudio"):
-            found.append((pid, cmdline))
+        argv = [part.decode("utf-8", "replace") for part in raw.split(b"\x00") if part]
+        if not argv and not comm:
+            continue
+        if _is_pulseaudio_argv(comm, argv):
+            found.append((pid, " ".join(argv)))
     return found
 
 

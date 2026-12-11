@@ -18,6 +18,9 @@ Android shared storage (`~/Phone/Backups/Omdroid/`) that survives an APK reinsta
 
 ## Features
 - Atomic staging (`.tmp` → rename) + free-space check before writing
+- Skips `*.bak`, `*.prev`, and large re-downloadable binaries (> 20 MiB in `~/.local/bin` or
+  `~/.local/lib`) by default so backups stay small and fast, recording skipped binaries under
+  `MANIFEST.json["reinstall"]` (override with `--include-binaries`)
 - Embedded `MANIFEST.json` with per-file SHA-256 digests + sidecar `.sha256`
 - Preserves dotfiles, symlinks, and POSIX modes (`0755`, `0700`, `0600`)
 - Strict pre-restore verification rejects corrupt archives, checksum mismatches, and path traversal

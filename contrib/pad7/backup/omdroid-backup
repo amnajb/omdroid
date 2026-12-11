@@ -16,7 +16,7 @@ storage (~/Phone/Backups/Omdroid/) with:
 
 Usage:
   omdroid-backup create [--dest DIR] [--include PATH...] [--include-projects]
-                        [--encrypt] [--include-secrets] [--name TAG]
+                        [--include-binaries] [--encrypt] [--include-secrets] [--name TAG]
   omdroid-backup list [--dest DIR] [--json]
   omdroid-backup verify <archive>
   omdroid-backup restore <archive> (--target DIR | --in-place) [--no-prebackup]
@@ -64,6 +64,7 @@ DEFAULT_PATHS = [
     ".local/bin",
     ".local/lib",
     ".local/share/applications",
+    ".local/share/omdroid-fork",
     ".bashrc",
     ".bash_profile",
     ".profile",
@@ -135,6 +136,17 @@ SKIP_FILES = {
     "SingletonSocket",
     ".DS_Store",
 }
+
+SKIP_FILE_PATTERNS = (
+    "*.bak",
+    "*.prev",
+)
+
+# Large re-downloadable ELF binaries under ~/.local/bin or ~/.local/lib (mise, cliamp,
+# codex, gh, uv, herdr) bloat backups to hundreds of MB; skip > 20 MiB by default and
+# record them in MANIFEST.json["reinstall"] unless --include-binaries is passed.
+DEFAULT_MAX_BIN_MB = 20
+BINARY_PRUNE_PREFIXES = (".local/bin/", ".local/lib/")
 
 # Home-relative prefixes excluded unless --include-secrets (which requires --encrypt).
 SECRET_PREFIXES = (
@@ -261,16 +273,35 @@ def is_secret_path(rel_str):
     return False
 
 
-def collect_entries(home, rel_paths, include_secrets=False):
+def is_skipped_file(name):
+    if name in SKIP_FILES:
+        return True
+    for pat in SKIP_FILE_PATTERNS:
+        if fnmatch.fnmatch(name, pat):
+            return True
+    return False
+
+
+def max_bin_bytes():
+    try:
+        mb = float(os.environ.get("OMDROID_BACKUP_MAX_BIN_MB", str(DEFAULT_MAX_BIN_MB)))
+    except ValueError:
+        mb = float(DEFAULT_MAX_BIN_MB)
+    return max(0, int(mb * 1024 * 1024))
+
+
+def collect_entries(home, rel_paths, include_secrets=False, include_binaries=False):
     """Collect (arcname, full_path, lstat_info) safely without crossing into ~/Phone.
 
-    Returns (entries, skipped_secrets_count).
+    Returns (entries, skipped_secrets_count, reinstall_binaries).
     """
     home = home.resolve()
     phone_resolved = PHONE.resolve() if PHONE.exists() else None
+    bin_limit = max_bin_bytes()
     entries = []
     seen = set()
     skipped_secrets = [0]
+    reinstall = []
 
     def add_one(full_path, rel_str):
         if rel_str in seen:
@@ -289,7 +320,19 @@ def collect_entries(home, rel_paths, include_secrets=False):
             entries.append((rel_str, full_path, st))
             return
         if stat.S_ISREG(st.st_mode):
-            if full_path.name in SKIP_FILES:
+            if is_skipped_file(full_path.name):
+                return
+            if (
+                not include_binaries
+                and bin_limit > 0
+                and st.st_size > bin_limit
+                and rel_str.startswith(BINARY_PRUNE_PREFIXES)
+            ):
+                reinstall.append({
+                    "path": rel_str,
+                    "size": st.st_size,
+                    "reason": f"binary > {fmt_size(bin_limit)}",
+                })
                 return
             seen.add(rel_str)
             entries.append((rel_str, full_path, st))
@@ -310,7 +353,7 @@ def collect_entries(home, rel_paths, include_secrets=False):
             except OSError:
                 return
             for child in children:
-                if child.name in SKIP_DIRS or child.name in SKIP_FILES:
+                if child.name in SKIP_DIRS or is_skipped_file(child.name):
                     continue
                 add_one(child, f"{rel_str}/{child.name}")
 
@@ -335,7 +378,7 @@ def collect_entries(home, rel_paths, include_secrets=False):
         if full.exists() or full.is_symlink():
             add_one(full, rel_str)
 
-    return entries, skipped_secrets[0]
+    return entries, skipped_secrets[0], reinstall
 
 
 def get_passphrase(confirm=False):
@@ -446,7 +489,10 @@ def cmd_create(args):
     if args.include:
         rel_paths.extend(args.include)
 
-    entries, skipped_secrets = collect_entries(HOME, rel_paths, include_secrets=include_secrets)
+    include_binaries = bool(getattr(args, "include_binaries", False))
+    entries, skipped_secrets, reinstall = collect_entries(
+        HOME, rel_paths, include_secrets=include_secrets, include_binaries=include_binaries
+    )
     total_raw = sum(st.st_size for _, _, st in entries if stat.S_ISREG(st.st_mode))
 
     # Free-space check: require at least raw payload + 32 MiB headroom (conservative vs gzip).
@@ -522,6 +568,7 @@ def cmd_create(args):
                 "encrypted": encrypt,
                 "includes_secrets": include_secrets,
                 "excluded_secrets": skipped_secrets,
+                "reinstall": reinstall,
                 "file_count": len(file_hashes),
                 "dir_count": dir_count,
                 "symlink_count": link_count,
@@ -552,7 +599,7 @@ def cmd_create(args):
     notify("Workspace backup saved", f"{archive.name} ({size_str}, {len(file_hashes)} files)", urgency="low")
     print(f"archive={archive}")
     print(f"sha256={archive_sha}")
-    print(f"files={len(file_hashes)} dirs={dir_count} symlinks={link_count} size={size_str} encrypted={encrypt} excluded_secrets={skipped_secrets}")
+    print(f"files={len(file_hashes)} dirs={dir_count} symlinks={link_count} size={size_str} encrypted={encrypt} excluded_secrets={skipped_secrets} reinstall_binaries={len(reinstall)}")
     return 0
 
 
@@ -792,6 +839,7 @@ def main(argv=None):
     p_cr.add_argument("--dest", help="Backup destination directory")
     p_cr.add_argument("--include", action="append", help="Extra home-relative path to include")
     p_cr.add_argument("--include-projects", action="store_true", help="Also include ~/Projects and ~/Documents")
+    p_cr.add_argument("--include-binaries", action="store_true", help="Also include large (>20MB) binaries in ~/.local/bin and ~/.local/lib")
     p_cr.add_argument("--encrypt", action="store_true", help="Encrypt archive with AES-256-CBC + PBKDF2")
     p_cr.add_argument("--include-secrets", action="store_true", help="Include ~/.ssh, ~/.gnupg, and CLI tokens (requires --encrypt)")
     p_cr.add_argument("--name", help="Optional tag appended to archive filename")

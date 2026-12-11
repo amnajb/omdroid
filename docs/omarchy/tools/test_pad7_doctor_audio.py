@@ -99,6 +99,53 @@ class Pad7DoctorAudioTest(unittest.TestCase):
         self.assertEqual(clip_out.read_text(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         self.assertEqual(home_marker.read_text().strip(), "home")
 
+    def test_audio_detects_android_linker64_pulseaudio(self):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("omdroid_audio_mod", str(AUDIO_BIN))
+        spec = importlib.util.spec_from_loader("omdroid_audio_mod", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        mock_proc = self.tmp / "proc"
+        p_pa = mock_proc / "12345"
+        p_pa.mkdir(parents=True)
+        (p_pa / "comm").write_text("linker64\n")
+        (p_pa / "cmdline").write_bytes(
+            b"/system/bin/linker64\x00/data/user/0/com.phoshdroid.app/files/usr/bin/pulseaudio\x00"
+            b"--load=module-aaudio-sink\x00"
+        )
+        p_other = mock_proc / "12346"
+        p_other.mkdir(parents=True)
+        (p_other / "comm").write_text("bash\n")
+        (p_other / "cmdline").write_bytes(b"bash\x00-c\x00echo pulseaudio\x00")
+
+        found = mod.find_pulseaudio(proc_root=mock_proc)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0][0], 12345)
+        self.assertIn("module-aaudio-sink", found[0][1])
+
+    def test_herdr_setup_updates_existing_config_toml_idempotently(self):
+        herdr_setup = REPO / "contrib/pad7/herdr/omdroid-herdr-setup"
+        cfg_dir = self.home / ".config/herdr"
+        cfg_dir.mkdir(parents=True)
+        cfg = cfg_dir / "config.toml"
+        cfg.write_text("[ui]\nsidebar = true\n")
+        sess_target = self.tmp / "h"
+        env = dict(self.env, OMDROID_HERDR_SESSIONS_DIR=str(sess_target))
+
+        r1 = subprocess.run(["bash", str(herdr_setup), "--config"], env=env, capture_output=True, text=True)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        text1 = cfg.read_text()
+        self.assertIn("[remote]", text1)
+        self.assertIn("manage_ssh_config = false", text1)
+        self.assertTrue((cfg_dir / "sessions").is_symlink())
+
+        # Second run must be idempotent (no duplicate [remote] or manage_ssh_config).
+        r2 = subprocess.run(["bash", str(herdr_setup), "--config"], env=env, capture_output=True, text=True)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(cfg.read_text(), text1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -171,6 +171,40 @@ class OmdroidBackupTest(unittest.TestCase):
         remaining = list(self.dest.glob("omdroid-backup-*.tar.gz"))
         self.assertEqual(len(remaining), 2)
 
+    def test_skips_bak_prev_and_large_binaries_with_reinstall_manifest(self):
+        import json
+        (self.home / ".local/bin/codex.bak").write_bytes(b"B" * 2048)
+        (self.home / ".local/bin/cliamp.prev").write_bytes(b"P" * 2048)
+        big_bin = self.home / ".local/bin/mise"
+        big_bin.write_bytes(b"\x7fELF" + (b"X" * 32768))
+        big_bin.chmod(0o755)
+
+        small_cap_env = dict(self.env, OMDROID_BACKUP_MAX_BIN_MB="0.01")
+        cr = self.run_cli("create", "--name", "slim", env=small_cap_env)
+        self.assertEqual(cr.returncode, 0, cr.stderr)
+        self.assertIn("reinstall_binaries=1", cr.stdout)
+        archive = Path(next(ln.split("=", 1)[1] for ln in cr.stdout.splitlines() if ln.startswith("archive=")))
+
+        with tarfile.open(archive, "r:gz") as tf:
+            names = set(tf.getnames())
+            self.assertNotIn("home/.local/bin/codex.bak", names)
+            self.assertNotIn("home/.local/bin/cliamp.prev", names)
+            self.assertNotIn("home/.local/bin/mise", names)
+            self.assertIn("home/.local/bin/mytool", names)
+            manifest = json.loads(tf.extractfile("MANIFEST.json").read().decode("utf-8"))
+        self.assertEqual(len(manifest["reinstall"]), 1)
+        self.assertEqual(manifest["reinstall"][0]["path"], ".local/bin/mise")
+
+        # --include-binaries includes the large binary, still skipping .bak/.prev.
+        cr2 = self.run_cli("create", "--include-binaries", "--name", "withbin", env=small_cap_env)
+        self.assertEqual(cr2.returncode, 0, cr2.stderr)
+        archive2 = Path(next(ln.split("=", 1)[1] for ln in cr2.stdout.splitlines() if ln.startswith("archive=")))
+        with tarfile.open(archive2, "r:gz") as tf:
+            names2 = set(tf.getnames())
+            self.assertIn("home/.local/bin/mise", names2)
+            self.assertNotIn("home/.local/bin/codex.bak", names2)
+            self.assertNotIn("home/.local/bin/cliamp.prev", names2)
+
 
 if __name__ == "__main__":
     unittest.main()
