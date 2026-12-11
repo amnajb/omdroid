@@ -37,6 +37,26 @@ ICON_TEXT = "\U000f014d"       # 󰅍
 ICON_IMAGE = "\U000f02e9"      # 󰋩
 ICON_CLEAR = "\U000f01b4"      # 󰆴
 
+SENSITIVE_MIME_HINTS = {
+    "x-kde-passwordManagerHint",
+    "application/x-kde-passwordManagerHint",
+}
+
+
+def is_sensitive_context(mime_types=None, clipboard_state=None):
+    """Return True if a clipboard change came from a password manager or clear/nil state."""
+    state = (clipboard_state if clipboard_state is not None else os.environ.get("CLIPBOARD_STATE", "")).strip().lower()
+    if state in ("sensitive", "clear", "nil"):
+        return True
+    if mime_types:
+        if isinstance(mime_types, str):
+            types = {line.strip() for line in mime_types.splitlines() if line.strip()}
+        else:
+            types = {str(t).strip() for t in mime_types if str(t).strip()}
+        if types & SENSITIVE_MIME_HINTS:
+            return True
+    return False
+
 
 def state_dir():
     base = os.environ.get("XDG_STATE_HOME")
@@ -210,9 +230,11 @@ def load_entries():
     return _read_unlocked(hfile)["entries"]
 
 
-def record_text(text, source="guest"):
+def record_text(text, source="guest", sensitive=False):
     """Record a UTF-8 text clipboard item. Returns the entry dict or None if skipped."""
     if os.environ.get("OMDROID_CLIPHIST", "1") == "0":
+        return None
+    if sensitive or is_sensitive_context():
         return None
     if not isinstance(text, str) or not text.strip():
         return None
@@ -492,6 +514,8 @@ def cmd_list(args):
 
 
 def cmd_add(args):
+    if args.sensitive or is_sensitive_context():
+        return 0
     if args.png:
         raw = sys.stdin.buffer.read()
         entry = record_image(raw, source=args.source)
@@ -500,7 +524,7 @@ def cmd_add(args):
             text = " ".join(args.text)
         else:
             text = sys.stdin.read()
-        entry = record_text(text, source=args.source)
+        entry = record_text(text, source=args.source, sensitive=args.sensitive)
     if entry is None:
         return 1
     print(entry["id"])
@@ -561,6 +585,7 @@ def build_parser():
     p_add = sub.add_parser("add", help="Record text (or --png on stdin) into history")
     p_add.add_argument("--source", default="manual", help="Origin tag (guest, android, manual)")
     p_add.add_argument("--png", action="store_true", help="Read PNG bytes from stdin")
+    p_add.add_argument("--sensitive", action="store_true", help="Mark payload as password-manager sensitive (skipped)")
     p_add.add_argument("text", nargs="*", help="Text to record (reads stdin if omitted)")
     p_add.set_defaults(func=cmd_add)
 

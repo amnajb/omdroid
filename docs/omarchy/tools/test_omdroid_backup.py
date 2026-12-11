@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Host tests for contrib/pad7/backup/omdroid-backup."""
-import hashlib
+import io
 import os
 from pathlib import Path
 import shutil
@@ -22,19 +22,26 @@ class OmdroidBackupTest(unittest.TestCase):
         self.dest = self.tmp / "backups"
         self.restore = self.tmp / "restored"
         (self.home / ".config/hypr").mkdir(parents=True)
+        (self.home / ".config/gh").mkdir(parents=True)
+        (self.home / ".config/chromium/Default").mkdir(parents=True)
+        (self.home / ".config/Element").mkdir(parents=True)
+        (self.home / ".local/state/omdroid").mkdir(parents=True)
         (self.home / ".ssh").mkdir(mode=0o700)
         (self.home / ".local/bin").mkdir(parents=True)
         (self.home / "Projects/demo").mkdir(parents=True)
         (self.home / "Phone").mkdir(parents=True)
 
-        # Populate dotfiles, private keys, executable script, symlink, Unicode file, and cache to skip.
+        # Populate safe dotfiles, executable script, symlink, Unicode file, PLUS secrets & browsers.
         (self.home / ".bashrc").write_text("export FOO=bar\n")
         (self.home / ".config/hypr/bindings.lua").write_text("-- bindings\n")
-        (self.home / ".config/Chromium/Cache").mkdir(parents=True)
-        (self.home / ".config/Chromium/Cache/big.bin").write_bytes(b"X" * 1024)
-        key = self.home / ".ssh/id_test"
+        (self.home / ".config/gh/hosts.yml").write_text("github.com:\n  oauth_token: gho_secret\n")
+        (self.home / ".config/chromium/Default/Login Data").write_bytes(b"SECRET-COOKIE")
+        (self.home / ".config/Element/session.json").write_text('{"token":"matrix-secret"}')
+        (self.home / ".local/state/omdroid/cliphist.json").write_text('{"entries":[{"text":"pw"}]}')
+        key = self.home / ".ssh/id_ed25519"
         key.write_text("PRIVATE-TEST-KEY\n")
         key.chmod(0o600)
+        (self.home / "Projects/demo/.env").write_text("API_KEY=supersecret\n")
         tool = self.home / ".local/bin/mytool"
         tool.write_text("#!/bin/sh\necho ok\n")
         tool.chmod(0o755)
@@ -52,14 +59,15 @@ class OmdroidBackupTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_cli(self, *args):
+    def run_cli(self, *args, env=None):
         return subprocess.run(
             [sys.executable, str(BACKUP_BIN), *args],
-            env=self.env, capture_output=True, text=True, timeout=30,
+            env=env or self.env, capture_output=True, text=True, timeout=30,
         )
 
-    def test_create_verify_and_restore_preserves_dotfiles_symlinks_modes_and_unicode(self):
-        cr = self.run_cli("create", "--include-projects", "--name", "trip")
+    def test_default_backup_excludes_secrets_and_browsers_and_preserves_safe_files(self):
+        # Even if caller passes --include .config, browser profiles and tokens must stay excluded.
+        cr = self.run_cli("create", "--include-projects", "--include", ".config", "--name", "trip")
         self.assertEqual(cr.returncode, 0, cr.stderr)
         archive = Path(next(ln.split("=", 1)[1] for ln in cr.stdout.splitlines() if ln.startswith("archive=")))
         self.assertTrue(archive.is_file())
@@ -72,20 +80,53 @@ class OmdroidBackupTest(unittest.TestCase):
         rs = self.run_cli("restore", str(archive), "--target", str(self.restore))
         self.assertEqual(rs.returncode, 0, rs.stderr)
         self.assertEqual((self.restore / ".bashrc").read_text(), "export FOO=bar\n")
+        self.assertEqual((self.restore / ".config/hypr/bindings.lua").read_text(), "-- bindings\n")
         self.assertEqual((self.restore / "Projects/demo/โน้ต-日本語.md").read_text(), "# ทดสอบ\n")
         self.assertEqual(stat.S_IMODE((self.restore / ".local/bin/mytool").stat().st_mode), 0o755)
-        self.assertEqual(stat.S_IMODE((self.restore / ".ssh/id_test").stat().st_mode), 0o600)
         self.assertTrue((self.restore / ".local/bin/mytool-link").is_symlink())
         self.assertEqual(os.readlink(self.restore / ".local/bin/mytool-link"), "mytool")
-        # Cache and Phone must NOT be backed up.
-        self.assertFalse((self.restore / ".config/Chromium/Cache/big.bin").exists())
+
+        # Secrets, browser profiles, messenger logins, .env, cliphist, and Phone must NOT be in plaintext backup.
+        self.assertFalse((self.restore / ".ssh/id_ed25519").exists())
+        self.assertFalse((self.restore / ".config/gh/hosts.yml").exists())
+        self.assertFalse((self.restore / ".config/chromium/Default/Login Data").exists())
+        self.assertFalse((self.restore / ".config/Element/session.json").exists())
+        self.assertFalse((self.restore / ".local/state/omdroid/cliphist.json").exists())
+        self.assertFalse((self.restore / "Projects/demo/.env").exists())
         self.assertFalse((self.restore / "Phone/should-not-backup.txt").exists())
+
+    def test_include_secrets_requires_encrypt_and_encrypted_round_trip_works(self):
+        # Plaintext --include-secrets must be refused.
+        refused = self.run_cli("create", "--include-secrets")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("--encrypt", refused.stderr)
+
+        enc_env = dict(self.env, OMDROID_BACKUP_PASSPHRASE="correct-horse-battery-staple")
+        cr = self.run_cli("create", "--encrypt", "--include-secrets", "--name", "enc", env=enc_env)
+        self.assertEqual(cr.returncode, 0, cr.stderr)
+        archive = Path(next(ln.split("=", 1)[1] for ln in cr.stdout.splitlines() if ln.startswith("archive=")))
+        self.assertTrue(archive.name.endswith(".tar.gz.enc"))
+        # Ciphertext on shared storage must NOT contain the plaintext SSH key.
+        self.assertNotIn(b"PRIVATE-TEST-KEY", archive.read_bytes())
+
+        # Wrong passphrase must fail verify.
+        bad_env = dict(self.env, OMDROID_BACKUP_PASSPHRASE="wrong-password")
+        vr_bad = self.run_cli("verify", str(archive), env=bad_env)
+        self.assertNotEqual(vr_bad.returncode, 0)
+
+        # Correct passphrase verifies and restores SSH key with mode 0600 and .ssh with mode 0700.
+        vr_ok = self.run_cli("verify", str(archive), env=enc_env)
+        self.assertEqual(vr_ok.returncode, 0, vr_ok.stderr)
+        rs = self.run_cli("restore", str(archive), "--target", str(self.restore), env=enc_env)
+        self.assertEqual(rs.returncode, 0, rs.stderr)
+        self.assertEqual((self.restore / ".ssh/id_ed25519").read_text(), "PRIVATE-TEST-KEY\n")
+        self.assertEqual(stat.S_IMODE((self.restore / ".ssh/id_ed25519").stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((self.restore / ".ssh").stat().st_mode), 0o700)
 
     def test_corrupt_archive_is_rejected_without_touching_target(self):
         cr = self.run_cli("create")
         self.assertEqual(cr.returncode, 0, cr.stderr)
         archive = Path(next(ln.split("=", 1)[1] for ln in cr.stdout.splitlines() if ln.startswith("archive=")))
-        # Corrupt the archive bytes.
         raw = bytearray(archive.read_bytes())
         raw[-10] ^= 0xFF
         archive.write_bytes(bytes(raw))
@@ -103,7 +144,6 @@ class OmdroidBackupTest(unittest.TestCase):
         with tarfile.open(bad, "w:gz") as tf:
             ti = tarfile.TarInfo(name="../escape.txt")
             ti.size = 3
-            import io
             tf.addfile(ti, io.BytesIO(b"bad"))
         vr = self.run_cli("verify", str(bad))
         self.assertNotEqual(vr.returncode, 0)

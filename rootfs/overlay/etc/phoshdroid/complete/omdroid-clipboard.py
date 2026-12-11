@@ -97,8 +97,10 @@ def _load_cliphist():
     return None
 
 
-def record_history(kind, payload, digest=None, source="guest"):
+def record_history(kind, payload, digest=None, source="guest", sensitive=False):
     """Append a clipboard event to omdroid-cliphist in-process (zero forks/wakeups)."""
+    if sensitive:
+        return
     mod = _load_cliphist()
     if mod is None:
         return
@@ -106,7 +108,7 @@ def record_history(kind, payload, digest=None, source="guest"):
         if kind == "image/png":
             mod.record_image(payload, digest=digest, source=source)
         elif kind == "text":
-            mod.record_text(payload, source=source)
+            mod.record_text(payload, source=source, sensitive=sensitive)
     except Exception as exc:  # noqa: BLE001
         debug("cliphist record failed: %s" % exc)
 
@@ -214,6 +216,7 @@ class Bridge:
         self.a_text = atom(dpy, "TEXT")
         self.a_text_plain = atom(dpy, "text/plain;charset=utf-8")
         self.a_png = atom(dpy, "image/png")
+        self.a_pw_hint = atom(dpy, "x-kde-passwordManagerHint")
         self.a_prop = atom(dpy, "OMDROID_CLIPBOARD")
         self.window = x11.XCreateSimpleWindow(dpy, self.root, -10, -10, 1, 1, 0, 0, 0)
         self.last_text = None        # the text we believe both sides hold
@@ -222,6 +225,7 @@ class Bridge:
         self.last_set_image = None   # raw PNG bytes we serve on X when current_x_kind == "image/png"
         self.last_set_image_hash = None
         self.current_x_kind = None   # "text" | "image/png" | None
+        self.x_sensitive = False
         self.pending = None          # ("targets"|"text"|"image/png", timestamp)
         self.wl: "WaylandWatch | None" = None   # set once the watch starts
         self.copies = []             # live wl-copy processes, newest last
@@ -332,7 +336,7 @@ class Bridge:
         self.copies = [p for p in self.copies if p.poll() is None][-4:]
         return True
 
-    def to_wayland(self, text):
+    def to_wayland(self, text, sensitive=False):
         if not text or text == self.last_text:
             return
         if not self._spawn_wl_copy(["wl-copy"], text.encode("utf-8")):
@@ -340,8 +344,8 @@ class Bridge:
         self.last_text = text
         self.last_set_on_x = text
         self.last_image_hash = None
-        record_history("text", text, source="android")
-        say("x -> wayland: %d chars" % len(text))
+        record_history("text", text, source="android", sensitive=sensitive)
+        say("x -> wayland: %d chars%s" % (len(text), " (sensitive)" if sensitive else ""))
 
     def to_wayland_image(self, png_bytes):
         if not png_bytes:
@@ -365,6 +369,7 @@ class Bridge:
         self.pending = None
         if stage == "targets":
             offered = set(self.read_targets())
+            self.x_sensitive = self.a_pw_hint in offered
             text_atoms = {self.a_utf8, self.a_string, self.a_text, self.a_text_plain}
             if offered & text_atoms or not offered:
                 self.pending = ("text", time.time())
@@ -377,20 +382,20 @@ class Bridge:
                                       self.window, CurrentTime)
                 x11.XFlush(self.dpy)
         elif stage == "text":
-            self.to_wayland(self.read_property())
+            self.to_wayland(self.read_property(), sensitive=self.x_sensitive)
         elif stage == "image/png":
             self.to_wayland_image(self.read_image_property())
 
     # --- Wayland -> X ---
-    def own_selection(self, text):
+    def own_selection(self, text, sensitive=False):
         self.last_text = text
         self.last_set_on_x = text
         self.last_image_hash = None
         self.current_x_kind = "text"
         x11.XSetSelectionOwner(self.dpy, self.a_clipboard, self.window, CurrentTime)
         x11.XFlush(self.dpy)
-        record_history("text", text, source="guest")
-        say("wayland -> x: %d chars" % len(text))
+        record_history("text", text, source="guest", sensitive=sensitive)
+        say("wayland -> x: %d chars%s" % (len(text), " (sensitive)" if sensitive else ""))
 
     def own_image_selection(self, png_bytes, digest):
         self.last_image_hash = digest
@@ -406,11 +411,15 @@ class Bridge:
     def to_x(self, item):
         if not item:
             return
-        kind, payload = item
+        if len(item) == 3:
+            kind, payload, sensitive = item
+        else:
+            kind, payload = item
+            sensitive = False
         if kind == "text":
             if not payload or (payload == self.last_text and payload == self.last_set_on_x):
                 return
-            self.own_selection(payload)
+            self.own_selection(payload, sensitive=sensitive)
         elif kind == "image/png":
             digest = hashlib.sha256(payload).hexdigest()
             if digest == self.last_image_hash and digest == self.last_set_image_hash:
@@ -524,8 +533,18 @@ class WaylandWatch:
             pass
 
     def command(self):
-        sink = ('cat > "%s.new" && mv -f "%s.new" "%s"'
-                % (self.path, self.path, self.path))
+        # Skip empty/cleared clipboard states and mark password-manager copies
+        # (CLIPBOARD_STATE=sensitive or Wayland x-kde-passwordManagerHint) so
+        # clipboard history never stores passwords on disk.
+        sens = "%s.sensitive" % self.path
+        sink = (
+            'case "${CLIPBOARD_STATE:-}" in nil|clear) exit 0 ;; esac; '
+            'if [ "${CLIPBOARD_STATE:-}" = "sensitive" ] || '
+            'wl-paste --list-types 2>/dev/null | grep -qx "x-kde-passwordManagerHint"; then '
+            ': > "%s"; else rm -f "%s"; fi; '
+            'cat > "%s.new" && mv -f "%s.new" "%s"'
+            % (sens, sens, self.path, self.path, self.path)
+        )
         if self.notify_w is not None:
             sink += " && { printf . >&%d; } 2>/dev/null; true" % self.notify_w
         return ["wl-paste", "--watch", "sh", "-c", sink]
@@ -606,8 +625,8 @@ class WaylandWatch:
     def take(self):
         """The newest clipboard payload from the guest, once per change.
 
-        Returns ("image/png", bytes) for a bounded PNG image, ("text", str) for UTF-8
-        text, or None when unchanged or oversized.
+        Returns ("image/png", bytes, False) for a bounded PNG image,
+        ("text", str, sensitive_bool) for UTF-8 text, or None when unchanged or oversized.
         """
         try:
             st = os.stat(self.path)
@@ -617,12 +636,17 @@ class WaylandWatch:
         if stamp == self.stamp:
             return None
         self.stamp = stamp
+        sensitive = os.path.exists("%s.sensitive" % self.path)
         try:
             with open(self.path, "rb") as fh:
                 raw = fh.read(MAX_IMAGE_BYTES + 1)
         except OSError:
             return None
-        return classify_payload(raw)
+        classified = classify_payload(raw)
+        if classified is None:
+            return None
+        kind, payload = classified
+        return (kind, payload, sensitive)
 
 
 def classify_payload(raw):

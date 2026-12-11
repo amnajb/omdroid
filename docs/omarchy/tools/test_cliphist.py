@@ -139,6 +139,7 @@ class CliphistTest(unittest.TestCase):
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             mod.record_history("text", "copied via bridge", source="android")
+            mod.record_history("text", "super-secret-password", source="guest", sensitive=True)
             mod.record_history("image/png", PNG_A, source="guest")
         finally:
             os.environ.clear()
@@ -150,6 +151,18 @@ class CliphistTest(unittest.TestCase):
         self.assertEqual(entries[0]["kind"], "image/png")
         self.assertEqual(entries[1]["text"], "copied via bridge")
         self.assertEqual(entries[1]["source"], "android")
+        self.assertNotIn("super-secret-password", listed.stdout.decode("utf-8"))
+
+    def test_password_manager_sensitive_copies_are_skipped(self):
+        env_sens = dict(self.env, CLIPBOARD_STATE="sensitive")
+        r1 = self.run_cli("add", "bitwarden-secret", env=env_sens)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = self.run_cli("add", "--sensitive", "1password-secret")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+
+        listed = self.run_cli("list", "--json")
+        entries = json.loads(listed.stdout.decode("utf-8"))
+        self.assertEqual(entries, [])
 
 
 if __name__ == "__main__":

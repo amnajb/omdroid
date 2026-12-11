@@ -74,7 +74,9 @@ The gaming port lives in the overlay (`rootfs/overlay/etc/phoshdroid/gaming/`, d
   `video/*` MIME defaults). See `media/README.md`.
 
 ## backup/
-- `omdroid-backup` — snapshots guest dotfiles, SSH/agent keys, Hyprland/Omarchy config, and project
-  trees into `~/Phone/Backups/Omdroid/` (which survives an APK uninstall or signing switch) with a
-  per-file SHA-256 manifest, safe staged restore, path-traversal rejection, and pruning. Wired to
-  `System → Workspace Backup` (`system.snapshots`). See `backup/README.md`.
+- `omdroid-backup` — snapshots non-secret guest dotfiles, Hyprland/Omarchy/editor configs, and
+  optional project trees into `~/Phone/Backups/Omdroid/` (which survives an APK uninstall or
+  signing switch) with a per-file SHA-256 manifest, safe staged restore, path-traversal rejection,
+  and pruning. Excludes SSH keys, tokens, browser profiles, messenger logins, and clipboard history
+  by default; `--encrypt --include-secrets` creates an AES-256 encrypted `.tar.gz.enc` archive.
+  Wired to `System → Workspace Backup` (`system.snapshots`). See `backup/README.md`.

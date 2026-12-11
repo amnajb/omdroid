@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """omdroid-backup — portable workspace backup & restore for Omdroid (survives APK wipes).
 
-Exports guest dotfiles, user configs, scripts, SSH keys, and optional project directories
-into a verified .tar.gz archive on Android shared storage (~/Phone/Backups/Omdroid/) with:
+Exports non-secret guest dotfiles, user configs, scripts, and optional project directories
+into a verified .tar.gz (or AES-256 encrypted .tar.gz.enc) archive on Android shared
+storage (~/Phone/Backups/Omdroid/) with:
+  - Safe-by-default privacy: excludes SSH keys, GPG keys, API/OAuth tokens, browser
+    profiles, messenger logins, and clipboard history from unencrypted shared storage
+  - Optional AES-256-CBC + PBKDF2 encryption (`--encrypt`, required for `--include-secrets`)
   - Free-space check before writing
   - Atomic staging (.tmp -> rename) so interrupted exports never leave corrupt archives
   - Embedded MANIFEST.json with per-file SHA-256 digests + sidecar .sha256 checksum
@@ -11,7 +15,8 @@ into a verified .tar.gz archive on Android shared storage (~/Phone/Backups/Omdro
     path-traversal members before touching a single file in the target directory
 
 Usage:
-  omdroid-backup create [--dest DIR] [--include PATH...] [--include-projects] [--name TAG]
+  omdroid-backup create [--dest DIR] [--include PATH...] [--include-projects]
+                        [--encrypt] [--include-secrets] [--name TAG]
   omdroid-backup list [--dest DIR] [--json]
   omdroid-backup verify <archive>
   omdroid-backup restore <archive> (--target DIR | --in-place) [--no-prebackup]
@@ -19,6 +24,9 @@ Usage:
   omdroid-backup menu
 """
 import argparse
+from contextlib import contextmanager
+import fnmatch
+import getpass
 import hashlib
 import io
 import json
@@ -29,6 +37,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 
 FORMAT_VERSION = 1
@@ -36,14 +45,25 @@ HOME = Path(os.environ.get("HOME", "/home/omarchy"))
 PHONE = Path(os.environ.get("OMDROID_PHONE_DIR", str(HOME / "Phone")))
 DEFAULT_DEST = Path(os.environ.get("OMDROID_BACKUP_DIR", str(PHONE / "Backups" / "Omdroid")))
 
-# Default home-relative paths to back up (all optional — missing ones are skipped).
+# Safe, non-secret home-relative allowlist (all optional — missing ones are skipped).
+# Never includes ~/.ssh, blanket ~/.config, browser profiles, messenger logins, or tokens.
 DEFAULT_PATHS = [
-    ".config",
-    ".ssh",
+    ".config/hypr",
+    ".config/omarchy",
+    ".config/omdroid",
+    ".config/omamobile",
+    ".config/foot",
+    ".config/nvim",
+    ".config/mpv",
+    ".config/cliamp",
+    ".config/herdr/config.toml",
+    ".config/git",
+    ".config/tmux",
+    ".config/user-dirs.dirs",
+    ".config/mimeapps.list",
     ".local/bin",
     ".local/lib",
     ".local/share/applications",
-    ".local/state/omdroid",
     ".bashrc",
     ".bash_profile",
     ".profile",
@@ -53,12 +73,21 @@ DEFAULT_PATHS = [
     ".asoundrc",
 ]
 
+SECRET_DEFAULT_PATHS = [
+    ".ssh",
+    ".gnupg",
+    ".config/gh",
+    ".config/mq",
+    ".config/marqo",
+]
+
 PROJECT_PATHS = [
     "Projects",
     "Documents",
 ]
 
-# Directory names skipped anywhere in the tree (caches, regenerated artifacts, browser blobs).
+# Directory names skipped anywhere in the tree (caches, regenerated artifacts, browser &
+# messenger profiles that hold session cookies / huge blobs).
 SKIP_DIRS = {
     "__pycache__",
     "node_modules",
@@ -78,6 +107,26 @@ SKIP_DIRS = {
     "extensions_crx_cache",
     "Phone",
     "Backups",
+    # Browser and messenger profiles (cookies, Login Data, session keys, large DBs)
+    "chromium",
+    "BraveSoftware",
+    "google-chrome",
+    "microsoft-edge",
+    "vivaldi",
+    "opera",
+    "mozilla",
+    "firefox",
+    "zen",
+    "Element",
+    "Signal",
+    "TelegramDesktop",
+    "LINE",
+    "line",
+    "gomuks",
+    "nheko",
+    "mautrix",
+    "discord",
+    "vesktop",
 }
 
 SKIP_FILES = {
@@ -86,6 +135,57 @@ SKIP_FILES = {
     "SingletonSocket",
     ".DS_Store",
 }
+
+# Home-relative prefixes excluded unless --include-secrets (which requires --encrypt).
+SECRET_PREFIXES = (
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".password-store",
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".config/gh",
+    ".config/marqo",
+    ".config/mq",
+    ".config/gcloud",
+    ".config/1Password",
+    ".config/Bitwarden",
+    ".config/tailscale",
+    ".config/claude",
+    ".config/codex",
+    ".config/gemini",
+    ".local/state/omdroid/cliphist.json",
+    ".local/state/omdroid/cliphist-images",
+)
+
+# Sensitive filenames/patterns excluded anywhere unless --include-secrets is active.
+SECRET_FILE_PATTERNS = (
+    ".netrc",
+    ".git-credentials",
+    "hosts.yml",
+    "credentials",
+    "credentials.json",
+    "auth.json",
+    "token",
+    "tokens.json",
+    "cookies.sqlite",
+    "Login Data",
+    "Local State",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.kdbx",
+    ".env",
+    ".env.*",
+)
 
 
 def notify(title, body, urgency="normal"):
@@ -141,15 +241,33 @@ def omarchy_version():
     return "unknown"
 
 
-def collect_entries(home, rel_paths):
-    """Collect (arcname, full_path, lstat_info) safely without crossing into ~/Phone."""
+def is_secret_path(rel_str):
+    for prefix in SECRET_PREFIXES:
+        if rel_str == prefix or rel_str.startswith(prefix + "/"):
+            return True
+    name = Path(rel_str).name
+    for pat in SECRET_FILE_PATTERNS:
+        if fnmatch.fnmatch(name, pat):
+            return True
+    return False
+
+
+def collect_entries(home, rel_paths, include_secrets=False):
+    """Collect (arcname, full_path, lstat_info) safely without crossing into ~/Phone.
+
+    Returns (entries, skipped_secrets_count).
+    """
     home = home.resolve()
     phone_resolved = PHONE.resolve() if PHONE.exists() else None
     entries = []
     seen = set()
+    skipped_secrets = [0]
 
     def add_one(full_path, rel_str):
         if rel_str in seen:
+            return
+        if not include_secrets and is_secret_path(rel_str):
+            skipped_secrets[0] += 1
             return
         try:
             st = full_path.lstat()
@@ -168,6 +286,8 @@ def collect_entries(home, rel_paths):
             entries.append((rel_str, full_path, st))
             return
         if stat.S_ISDIR(st.st_mode):
+            if full_path.name in SKIP_DIRS:
+                return
             if phone_resolved is not None:
                 try:
                     if full_path.resolve() == phone_resolved:
@@ -206,7 +326,72 @@ def collect_entries(home, rel_paths):
         if full.exists() or full.is_symlink():
             add_one(full, rel_str)
 
-    return entries
+    return entries, skipped_secrets[0]
+
+
+def get_passphrase(confirm=False):
+    env_pw = os.environ.get("OMDROID_BACKUP_PASSPHRASE")
+    if env_pw:
+        return env_pw
+    if not sys.stdin.isatty():
+        raise RuntimeError("Encrypted backup requires OMDROID_BACKUP_PASSPHRASE or an interactive terminal")
+    pw = getpass.getpass("Backup passphrase: ")
+    if not pw:
+        raise RuntimeError("Passphrase cannot be empty")
+    if confirm:
+        pw2 = getpass.getpass("Confirm passphrase: ")
+        if pw != pw2:
+            raise RuntimeError("Passphrases do not match")
+    return pw
+
+
+def encrypt_file(src_path, dst_path, passphrase):
+    if not shutil.which("openssl"):
+        raise RuntimeError("openssl not found; cannot encrypt backup")
+    env = dict(os.environ, OMDROID_ENC_PW=passphrase)
+    res = subprocess.run(
+        [
+            "openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "200000",
+            "-salt", "-pass", "env:OMDROID_ENC_PW",
+            "-in", str(src_path), "-out", str(dst_path),
+        ],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"openssl encrypt failed: {res.stderr.strip()}")
+
+
+@contextmanager
+def opened_tar_path(archive_path):
+    """Yield a readable .tar.gz path, transparently decrypting .tar.gz.enc into private /tmp."""
+    archive = Path(archive_path)
+    if not archive.name.endswith(".enc"):
+        yield archive
+        return
+    if not shutil.which("openssl"):
+        raise RuntimeError("openssl not found; cannot decrypt backup")
+    pw = get_passphrase(confirm=False)
+    fd, tmp_name = tempfile.mkstemp(prefix="omdroid-dec-", suffix=".tar.gz")
+    os.close(fd)
+    os.chmod(tmp_name, 0o600)
+    try:
+        env = dict(os.environ, OMDROID_ENC_PW=pw)
+        res = subprocess.run(
+            [
+                "openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "200000",
+                "-pass", "env:OMDROID_ENC_PW",
+                "-in", str(archive), "-out", tmp_name,
+            ],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError("decryption failed (wrong passphrase or corrupt archive)")
+        yield Path(tmp_name)
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
 
 
 def ensure_writable_dest(dest):
@@ -224,17 +409,35 @@ def ensure_writable_dest(dest):
 
 
 def cmd_create(args):
+    encrypt = bool(getattr(args, "encrypt", False))
+    include_secrets = bool(getattr(args, "include_secrets", False))
+    if include_secrets and not encrypt:
+        msg = "Refusing to write SSH keys/secrets unencrypted to shared storage; pass --encrypt as well."
+        notify("Backup refused (unencrypted secrets)", msg)
+        print(f"omdroid-backup: {msg}", file=sys.stderr)
+        return 2
+
     dest = Path(args.dest) if args.dest else DEFAULT_DEST
     if not ensure_writable_dest(dest):
         return 1
 
+    passphrase = None
+    if encrypt:
+        try:
+            passphrase = get_passphrase(confirm=True)
+        except RuntimeError as exc:
+            print(f"omdroid-backup: {exc}", file=sys.stderr)
+            return 2
+
     rel_paths = list(DEFAULT_PATHS)
+    if include_secrets:
+        rel_paths.extend(SECRET_DEFAULT_PATHS)
     if args.include_projects:
         rel_paths.extend(PROJECT_PATHS)
     if args.include:
         rel_paths.extend(args.include)
 
-    entries = collect_entries(HOME, rel_paths)
+    entries, skipped_secrets = collect_entries(HOME, rel_paths, include_secrets=include_secrets)
     total_raw = sum(st.st_size for _, _, st in entries if stat.S_ISREG(st.st_mode))
 
     # Free-space check: require at least raw payload + 32 MiB headroom (conservative vs gzip).
@@ -251,8 +454,18 @@ def cmd_create(args):
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     tag = f"-{args.name}" if args.name else ""
-    archive = dest / f"omdroid-backup-{stamp}{tag}.tar.gz"
-    tmp = dest / f".{archive.name}.tmp.{os.getpid()}"
+    ext = ".tar.gz.enc" if encrypt else ".tar.gz"
+    archive = dest / f"omdroid-backup-{stamp}{tag}{ext}"
+    # When encrypting, build the plaintext tarball inside private /tmp (mode 0600) so plaintext
+    # secrets NEVER touch shared Android storage even transiently.
+    if encrypt:
+        fd, tar_tmp_str = tempfile.mkstemp(prefix="omdroid-plain-", suffix=".tar.gz")
+        os.close(fd)
+        os.chmod(tar_tmp_str, 0o600)
+        tar_tmp = Path(tar_tmp_str)
+    else:
+        tar_tmp = dest / f".{archive.name}.tmp.{os.getpid()}"
+    final_tmp = dest / f".{archive.name}.tmp.{os.getpid()}"
     sidecar = dest / f"{archive.name}.sha256"
 
     file_hashes = {}
@@ -260,7 +473,7 @@ def cmd_create(args):
     link_count = 0
 
     try:
-        with tarfile.open(tmp, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+        with tarfile.open(tar_tmp, "w:gz", format=tarfile.PAX_FORMAT) as tf:
             for arcname, full_path, st in entries:
                 member_name = f"home/{arcname}"
                 if stat.S_ISLNK(st.st_mode):
@@ -297,6 +510,9 @@ def cmd_create(args):
                 "format": FORMAT_VERSION,
                 "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "omarchy_version": omarchy_version(),
+                "encrypted": encrypt,
+                "includes_secrets": include_secrets,
+                "excluded_secrets": skipped_secrets,
                 "file_count": len(file_hashes),
                 "dir_count": dir_count,
                 "symlink_count": link_count,
@@ -310,20 +526,24 @@ def cmd_create(args):
             mti.mtime = int(time.time())
             tf.addfile(mti, io.BytesIO(mbytes))
 
-        archive_sha = sha256_file(tmp)
-        os.replace(tmp, archive)
+        if encrypt:
+            encrypt_file(tar_tmp, final_tmp, passphrase)
+            tar_tmp.unlink(missing_ok=True)
+        archive_sha = sha256_file(final_tmp)
+        os.replace(final_tmp, archive)
         sidecar_tmp = dest / f".{sidecar.name}.tmp.{os.getpid()}"
         sidecar_tmp.write_text(f"{archive_sha}  {archive.name}\n", encoding="utf-8")
         os.replace(sidecar_tmp, sidecar)
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        tar_tmp.unlink(missing_ok=True)
+        final_tmp.unlink(missing_ok=True)
         raise
 
     size_str = fmt_size(archive.stat().st_size)
     notify("Workspace backup saved", f"{archive.name} ({size_str}, {len(file_hashes)} files)", urgency="low")
     print(f"archive={archive}")
     print(f"sha256={archive_sha}")
-    print(f"files={len(file_hashes)} dirs={dir_count} symlinks={link_count} size={size_str}")
+    print(f"files={len(file_hashes)} dirs={dir_count} symlinks={link_count} size={size_str} encrypted={encrypt} excluded_secrets={skipped_secrets}")
     return 0
 
 
@@ -352,25 +572,26 @@ def verify_archive(archive_path):
     manifest = None
     seen_files = {}
     try:
-        with tarfile.open(archive, "r:*") as tf:
-            for member in tf.getmembers():
-                if not validate_member_name(member.name):
-                    return False, f"unsafe member path in archive: {member.name!r}", None
-                if member.name == "MANIFEST.json":
-                    f = tf.extractfile(member)
-                    if f is None:
-                        return False, "MANIFEST.json is not a regular file", None
-                    manifest = json.loads(f.read().decode("utf-8"))
-                elif member.isfile():
-                    f = tf.extractfile(member)
-                    if f is None:
-                        return False, f"cannot read file member: {member.name}", None
-                    seen_files[member.name] = sha256_stream(f)
-                elif member.islnk():
-                    return False, f"hardlink member rejected (proot safety): {member.name}", None
-                elif member.isdev() or member.isfifo():
-                    return False, f"special device/fifo rejected: {member.name}", None
-    except (tarfile.TarError, OSError, ValueError) as exc:
+        with opened_tar_path(archive) as tar_path:
+            with tarfile.open(tar_path, "r:*") as tf:
+                for member in tf.getmembers():
+                    if not validate_member_name(member.name):
+                        return False, f"unsafe member path in archive: {member.name!r}", None
+                    if member.name == "MANIFEST.json":
+                        f = tf.extractfile(member)
+                        if f is None:
+                            return False, "MANIFEST.json is not a regular file", None
+                        manifest = json.loads(f.read().decode("utf-8"))
+                    elif member.isfile():
+                        f = tf.extractfile(member)
+                        if f is None:
+                            return False, f"cannot read file member: {member.name}", None
+                        seen_files[member.name] = sha256_stream(f)
+                    elif member.islnk():
+                        return False, f"hardlink member rejected (proot safety): {member.name}", None
+                    elif member.isdev() or member.isfifo():
+                        return False, f"special device/fifo rejected: {member.name}", None
+    except (tarfile.TarError, OSError, ValueError, RuntimeError) as exc:
         return False, f"corrupt archive: {exc}", None
 
     if not isinstance(manifest, dict) or manifest.get("format") != FORMAT_VERSION:
@@ -417,50 +638,51 @@ def cmd_restore(args):
 
     restored_files = 0
     restored_links = 0
-    with tarfile.open(args.archive, "r:*") as tf:
-        members = tf.getmembers()
-        # Directories first so parent modes do not block child creation.
-        dir_modes = []
-        for member in members:
-            if member.name == "MANIFEST.json":
-                continue
-            rel = Path(*Path(member.name).parts[1:])
-            dst = (target / rel)
-            if target != dst and target not in dst.parents:
-                print(f"omdroid-backup: path escape blocked: {member.name}", file=sys.stderr)
-                return 1
-            if member.isdir():
-                dst.mkdir(parents=True, exist_ok=True)
-                dir_modes.append((dst, member.mode & 0o777))
-            elif member.issym():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                if dst.exists() or dst.is_symlink():
-                    if dst.is_dir() and not dst.is_symlink():
-                        shutil.rmtree(dst)
-                    else:
-                        dst.unlink()
-                os.symlink(member.linkname, dst)
-                restored_links += 1
-            elif member.isfile():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                tmp = dst.parent / f".{dst.name}.restore.{os.getpid()}"
+    with opened_tar_path(args.archive) as tar_path:
+        with tarfile.open(tar_path, "r:*") as tf:
+            members = tf.getmembers()
+            # Directories first so parent modes do not block child creation.
+            dir_modes = []
+            for member in members:
+                if member.name == "MANIFEST.json":
+                    continue
+                rel = Path(*Path(member.name).parts[1:])
+                dst = (target / rel)
+                if target != dst and target not in dst.parents:
+                    print(f"omdroid-backup: path escape blocked: {member.name}", file=sys.stderr)
+                    return 1
+                if member.isdir():
+                    dst.mkdir(parents=True, exist_ok=True)
+                    dir_modes.append((dst, member.mode & 0o777))
+                elif member.issym():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if dst.exists() or dst.is_symlink():
+                        if dst.is_dir() and not dst.is_symlink():
+                            shutil.rmtree(dst)
+                        else:
+                            dst.unlink()
+                    os.symlink(member.linkname, dst)
+                    restored_links += 1
+                elif member.isfile():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = dst.parent / f".{dst.name}.restore.{os.getpid()}"
+                    try:
+                        src_f = tf.extractfile(member)
+                        assert src_f is not None
+                        with open(tmp, "wb") as out_f:
+                            shutil.copyfileobj(src_f, out_f, length=262144)
+                        os.chmod(tmp, member.mode & 0o777)
+                        os.replace(tmp, dst)
+                    except BaseException:
+                        tmp.unlink(missing_ok=True)
+                        raise
+                    restored_files += 1
+            # Apply saved directory modes deepest-first (so 0700 on ~/.ssh is restored accurately).
+            for dpath, mode in sorted(dir_modes, key=lambda pair: len(pair[0].parts), reverse=True):
                 try:
-                    src_f = tf.extractfile(member)
-                    assert src_f is not None
-                    with open(tmp, "wb") as out_f:
-                        shutil.copyfileobj(src_f, out_f, length=262144)
-                    os.chmod(tmp, member.mode & 0o777)
-                    os.replace(tmp, dst)
-                except BaseException:
-                    tmp.unlink(missing_ok=True)
-                    raise
-                restored_files += 1
-        # Apply saved directory modes deepest-first (so 0700 on ~/.ssh is restored accurately).
-        for dpath, mode in sorted(dir_modes, key=lambda pair: len(pair[0].parts), reverse=True):
-            try:
-                os.chmod(dpath, mode)
-            except OSError:
-                pass
+                    os.chmod(dpath, mode)
+                except OSError:
+                    pass
 
     notify("Workspace restored", f"{restored_files} files, {restored_links} symlinks -> {target}", urgency="low")
     print(f"RESTORE OK: {restored_files} files, {restored_links} symlinks -> {target}")
@@ -471,7 +693,8 @@ def list_archives(dest):
     if not dest.is_dir():
         return []
     items = []
-    for p in sorted(dest.glob("omdroid-backup-*.tar.gz"), reverse=True):
+    candidates = list(dest.glob("omdroid-backup-*.tar.gz")) + list(dest.glob("omdroid-backup-*.tar.gz.enc"))
+    for p in sorted(candidates, key=lambda x: x.name, reverse=True):
         try:
             st = p.stat()
             items.append({"path": p, "name": p.name, "size": st.st_size, "mtime": st.st_mtime})
@@ -560,6 +783,8 @@ def main(argv=None):
     p_cr.add_argument("--dest", help="Backup destination directory")
     p_cr.add_argument("--include", action="append", help="Extra home-relative path to include")
     p_cr.add_argument("--include-projects", action="store_true", help="Also include ~/Projects and ~/Documents")
+    p_cr.add_argument("--encrypt", action="store_true", help="Encrypt archive with AES-256-CBC + PBKDF2")
+    p_cr.add_argument("--include-secrets", action="store_true", help="Include ~/.ssh, ~/.gnupg, and CLI tokens (requires --encrypt)")
     p_cr.add_argument("--name", help="Optional tag appended to archive filename")
 
     p_ls = sub.add_parser("list", help="List available backups")

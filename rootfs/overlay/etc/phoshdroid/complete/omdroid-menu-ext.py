@@ -83,9 +83,9 @@ ENTRIES = [
     ("system.snapshots", run_or_explain_row(
         "\U000f006f", "Workspace Backup", "omdroid-backup",
         "Workspace Backup not installed",
-        "Install contrib/pad7/backup/omdroid-backup to snapshot configs, keys, and projects to ~/Phone/Backups/Omdroid.",
+        "Install contrib/pad7/backup/omdroid-backup to snapshot non-secret configs and projects to ~/Phone/Backups/Omdroid.",
         "omdroid-backup menu",
-        "Snapshot and restore dotfiles, keys, and projects to ~/Phone/Backups/Omdroid",
+        "Snapshot and restore non-secret configs and projects to ~/Phone/Backups/Omdroid",
     )),
     ("system.snapshots.restore", hidden("Restore This Snapshot")),
     ("system.firmware", hidden("Reboot to BIOS")),
