@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""omdroid-fork-overlay — keep fork fixes to /etc/phoshdroid in place across Omdroid launches.
+
+Every launch, the Omdroid app rewrites the files under /etc/phoshdroid that its APK ships
+(GuestOverlay.kt), so a fix copied there by hand lasts only until the next start. Until a
+fork APK carries the fixes, this re-applies them from a user-owned store, run from
+~/.config/hypr/autostart.lua:
+
+    ~/.local/share/omdroid-fork/overlay/<absolute path>   the fork's version of each file
+    ~/.local/share/omdroid-fork/bases                     "<sha256 or ->\t<path>": the APK
+                                                          version each fix was made against
+    ~/.local/share/omdroid-fork/links                     "<target>\t<link>" symlinks to keep
+
+A file is replaced only while the guest still holds exactly the recorded APK base (or the
+fork version already). A different APK ships a different base, so every fix it touches is
+skipped and logged instead of overwriting newer upstream code. "-" means the APK does not
+ship that path: the file is created when missing. "*" always applies the fork's copy (for
+helpers the APK does not ship; remove the store once a fork APK carries them).
+
+    omdroid-fork-overlay apply [--no-restart]   copy fixes, refresh links, restart helpers
+    omdroid-fork-overlay status                 show each file's state
+
+Helpers already running from an old copy (fit-x11, the clipboard bridge, omarchy-watch)
+are restarted with their original environment and arguments; the Omarchy menu block is
+re-applied when omdroid-menu-ext.py changed.
+"""
+import hashlib
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STORE = Path(os.environ.get("OMDROID_FORK_STORE", HOME / ".local/share/omdroid-fork"))
+OVERLAY = STORE / "overlay"
+BASES = STORE / "bases"
+LINKS = STORE / "links"
+LOG = Path(os.environ.get("OMDROID_FORK_LOG", HOME / ".local/state/omdroid/fork-overlay.log"))
+
+# Running helpers to restart when their script changed: script path -> extra processes to
+# end with it (the clipboard bridge owns a wl-paste watcher that it restarts itself).
+RESTART = {
+    "/etc/phoshdroid/fit-x11.py": (),
+    "/etc/phoshdroid/complete/omdroid-clipboard.py": ("wl-paste",),
+    "/etc/phoshdroid/omarchy-watch.py": (),
+}
+MENU_EXT = "/etc/phoshdroid/complete/omdroid-menu-ext.py"
+
+
+def log(msg):
+    line = time.strftime("%m-%d %H:%M:%S ") + msg
+    print(msg)
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def sha(path):
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return "-"
+
+
+def read_table(path):
+    rows = {}
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            if line.strip() and not line.startswith("#") and "\t" in line:
+                a, b = line.split("\t", 1)
+                rows[b] = a
+    return rows
+
+
+def fixes():
+    bases = read_table(BASES)
+    for src in sorted(p for p in OVERLAY.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+        target = "/" + str(src.relative_to(OVERLAY))
+        yield target, src, bases.get(target)
+
+
+def state(target, src, base):
+    have = sha(target)
+    if have == sha(src):
+        return "applied"
+    if base is None:
+        return "no-base"
+    if base == "*" or have == base:
+        return "pending"
+    return "stale"
+
+
+def procs_running(script):
+    out = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if len(argv) > 1 and os.path.basename(argv[0].decode(errors="replace")).startswith("python") \
+                and argv[1].decode(errors="replace") == script:
+            out.append(int(pid))
+    return out
+
+
+def restart(script, companions):
+    pids = []
+    for _ in range(40):  # helpers start alongside autostart: wait up to 20 s for them
+        pids = procs_running(script)
+        if pids:
+            break
+        time.sleep(0.5)
+    if not pids:
+        log(f"restart: {script} is not running; it will use the fix at its next start")
+        return
+    pid = pids[0]
+    try:
+        env = dict(e.split("=", 1) for e in Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0") if "=" in e)
+        argv = [a for a in Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0") if a]
+    except OSError as exc:
+        log(f"restart: cannot read {script} (pid {pid}): {exc}")
+        return
+    for p in pids:
+        try:
+            os.kill(p, signal.SIGTERM)
+        except OSError:
+            pass
+    time.sleep(0.5)
+    for name in companions:
+        subprocess.run(["pkill", "-x", name], check=False)
+    subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    log(f"restart: {script} (was pid {pid})")
+
+
+def cmd_apply(no_restart):
+    changed = []
+    for target, src, base in fixes():
+        st = state(target, src, base)
+        if st == "pending":
+            tmp = f"{target}.fork.{os.getpid()}"
+            try:
+                Path(target).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, tmp)
+                os.chmod(tmp, os.stat(src).st_mode & 0o7777)
+                os.replace(tmp, target)
+                changed.append(target)
+                log(f"applied {target}")
+            except OSError as exc:
+                log(f"failed {target}: {exc}")
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        elif st in ("stale", "no-base"):
+            log(f"skipped {target}: {st} (the guest's copy is not the version this fix was made for)")
+    # rows are "<target>\t<link>"; read_table keys them by the link
+    for link, target in read_table(LINKS).items():
+        if os.path.islink(link) and os.readlink(link) == target:
+            continue
+        if os.path.exists(link) and not os.path.islink(link):
+            log(f"skipped link {link}: a real file is there")
+            continue
+        try:
+            tmp = f"{link}.fork.{os.getpid()}"
+            os.symlink(target, tmp)
+            os.replace(tmp, link)
+            log(f"linked {link} -> {target}")
+        except OSError as exc:
+            log(f"failed link {link}: {exc}")
+    menu_block = HOME / ".config/omarchy/extensions/omarchy-menu.jsonc"
+    # The app's own setup rewrites the menu block from its (old) omdroid-menu-ext.py at each
+    # launch, so re-apply whenever the fork's version is in place and its rows are missing.
+    ours = OVERLAY / MENU_EXT.lstrip("/")
+    block = menu_block.read_text() if menu_block.is_file() else ""
+    if ours.is_file() and sha(MENU_EXT) == sha(ours) and (MENU_EXT in changed or "omdroid-menu-action" not in block):
+        r = subprocess.run([sys.executable, MENU_EXT, "apply"], capture_output=True, text=True)
+        log(f"menu: {(r.stdout or r.stderr).strip()}")
+    if not no_restart:
+        for script, companions in RESTART.items():
+            if script in changed:
+                restart(script, companions)
+    if not changed:
+        log("apply: nothing to change")
+    return 0
+
+
+def cmd_status():
+    for target, src, base in fixes():
+        print(f"{state(target, src, base):8} {target}")
+    for link, target in read_table(LINKS).items():
+        ok = os.path.islink(link) and os.readlink(link) == target
+        print(f"{'linked' if ok else 'missing':8} {link} -> {target}")
+    return 0
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "apply"
+    if cmd == "apply":
+        return cmd_apply("--no-restart" in argv)
+    if cmd == "status":
+        return cmd_status()
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
