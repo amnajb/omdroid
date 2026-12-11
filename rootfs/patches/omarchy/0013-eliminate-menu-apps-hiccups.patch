@@ -1,0 +1,225 @@
+Eliminate SUPER+SPACE > Apps stutter and redundant shell scans under proot.
+
+1. Run zero-arg `omarchy-shell <plugin> <method>` actions (such as
+   `omarchy-shell omarchy.dock apps`) in-process via `shell.callIfLoaded`
+   (extended to look up service plugins as well as panels, with `Dock.apps()`
+   exposed on the dock root), removing a ~350 ms bash + `qs ipc` fork on
+   every Menu -> Apps transition.
+2. Stop rescanning `/usr/share/icons` (`find | awk`, ~500 ms) and package
+   versions (`omarchy-launch-versions` / `pacman -Qo`, ~420 ms) on every
+   Menu or AppGrid open: icons stay change-driven, versions warm once 8 s
+   after startup and refresh on grid close at most every 10 minutes.
+3. Skip `iconIndex` / `versions` property reassignment on scan exit when the
+   scanned contents are unchanged, preventing mid-scroll QML binding storms.
+
+--- a/shell/plugins/dock/AppGrid.qml	2026-12-05 00:00:30.000000000 +0700
++++ b/shell/plugins/dock/AppGrid.qml	2026-12-11 18:36:07.229785280 +0700
+@@ -54,8 +54,8 @@
+   function open() {
+     root.selectedIndex = 0
+     if (root.appLibrary) {
+-      root.appLibrary.refreshIcons()
+-      root.appLibrary.refreshVersions()
++      if (typeof root.appLibrary.hasIconIndex !== "function" || !root.appLibrary.hasIconIndex())
++        root.appLibrary.refreshIcons()
+     }
+     // The cells from last time are reused when nothing changed, so the grid
+     // opens with its icons already drawn.
+@@ -76,6 +76,8 @@
+     root.dragging = false
+     root.dragEntry = null
+     root.menuEntry = null
++    if (root.appLibrary && typeof root.appLibrary.refreshVersions === "function")
++      root.appLibrary.refreshVersions(false)
+   }
+ 
+   function dragTo(entry, point) {
+--- a/shell/plugins/dock/Dock.qml	2026-12-05 00:00:30.000000000 +0700
++++ b/shell/plugins/dock/Dock.qml	2026-12-11 18:36:07.226407236 +0700
+@@ -429,12 +429,16 @@
+     }
+   }
+ 
++  function apps() {
++    appGrid.toggle()
++  }
++
+   ShellIpc {
+     target: "omarchy.dock"
+ 
+     // The layout commands call this after changing a workspace's mode.
+     function refresh(): void { root.refresh() }
+-    function apps(): void { appGrid.toggle() }
++    function apps(): void { root.apps() }
+   }
+ 
+   // An app dragged out of the app grid: the grid holds the pointer and
+--- a/shell/plugins/menu/MenuModel.js	2026-12-05 00:00:30.000000000 +0700
++++ b/shell/plugins/menu/MenuModel.js	2026-12-11 18:36:07.227823049 +0700
+@@ -682,6 +682,15 @@
+   return { id: match[1], payload: match[2] || "{}" }
+ }
+ 
++// An action that calls a zero-arg method on a loaded plugin or service
++// (e.g. `omarchy-shell omarchy.dock apps`) can run in-process, skipping the
++// bash and qs ipc forks.
++function pluginCallAction(action) {
++  var match = /^omarchy-shell ([A-Za-z0-9._-]+) ([A-Za-z0-9_]+)$/.exec(String(action || ""))
++  if (!match || match[1] === "shell") return null
++  return { id: match[1], method: match[2] }
++}
++
+ 
+ // Multi-select requests return stable values, without icons, in option order.
+ function dmenuValue(option) {
+@@ -803,6 +812,7 @@
+     dmenuSelections: dmenuSelections,
+     toggleDmenuSelection: toggleDmenuSelection,
+     parseKeybindingsRecords: parseKeybindingsRecords,
++    pluginCallAction: pluginCallAction,
+     displayRow: displayRow,
+     applyTranslations: applyTranslations
+   }
+--- a/shell/plugins/menu/Menu.qml	2026-12-05 00:00:30.000000000 +0700
++++ b/shell/plugins/menu/Menu.qml	2026-12-11 18:36:07.229276553 +0700
+@@ -188,6 +188,12 @@
+       if (root.shell && root.shell.summon(summon.id, summon.payload)) return
+     }
+ 
++    var pluginCall = typeof MenuModel.pluginCallAction === "function" ? MenuModel.pluginCallAction(command) : null
++    if (pluginCall && root.shell && typeof root.shell.callIfLoaded === "function") {
++      if (root.shell.callIfLoaded(pluginCall.id, pluginCall.method) !== "unknown")
++        return
++    }
++
+     Util.execDetached(command)
+   }
+ 
+@@ -1046,7 +1052,8 @@
+     loadProviderForMenu(activeMenu)
+     // The shell may start before first-install packages have finished placing
+     // their icons. Refresh here even when the desktop entry list did not change.
+-    if (root.appLibrary) root.appLibrary.refreshIcons()
++    if (root.appLibrary && (typeof root.appLibrary.hasIconIndex !== "function" || !root.appLibrary.hasIconIndex()))
++      root.appLibrary.refreshIcons()
+ 
+     Qt.callLater(function() { filterInput.forceActiveFocus() })
+   }
+--- a/shell/services/AppLibrary.qml	2026-12-11 18:36:05.842599028 +0700
++++ b/shell/services/AppLibrary.qml	2026-12-11 18:36:07.231244579 +0700
+@@ -45,6 +45,10 @@
+   // each time the app grid opens, since upgrades leave desktop entries alone.
+   property var versions: ({})
+   property var pendingVersions: ({})
++  property double lastVersionScanMs: 0
++  property bool versionsDirty: true
++  property string iconIndexDigest: ""
++  property string versionsDigest: ""
+ 
+   property int launchSerial: 0
+   property int launchToplevelCount: 0
+@@ -127,8 +131,27 @@
+     else desktopEntryScan.running = true
+   }
+ 
+-  function refreshVersions() {
+-    if (!versionScan.running) versionScan.running = true
++  function hasIconIndex() {
++    return Object.keys(root.iconIndex || {}).length > 0
++  }
++
++  function mapDigest(obj) {
++    var map = obj || ({})
++    var keys = Object.keys(map).sort()
++    var parts = new Array(keys.length)
++    for (var i = 0; i < keys.length; i++)
++      parts[i] = keys[i] + "\t" + map[keys[i]]
++    return keys.length + "\n" + parts.join("\n")
++  }
++
++  function refreshVersions(force) {
++    if (versionScan.running) return
++    var now = Date.now()
++    if (force !== true && !root.versionsDirty && root.lastVersionScanMs > 0
++        && (now - root.lastVersionScanMs) < 600000) return
++    root.versionsDirty = false
++    root.lastVersionScanMs = now
++    versionScan.running = true
+   }
+ 
+   function version(entry) {
+@@ -341,7 +364,11 @@
+     // Swapping the property re-evaluates every iconSource() binding, so
+     // newly found icons appear without rebuilding the list.
+     onExited: {
+-      root.iconIndex = root.pendingIconIndex
++      var digest = root.mapDigest(root.pendingIconIndex)
++      if (digest !== root.iconIndexDigest) {
++        root.iconIndexDigest = digest
++        root.iconIndex = root.pendingIconIndex
++      }
+       if (root.iconRescanQueued) {
+         root.iconRescanQueued = false
+         iconIndexDebounce.restart()
+@@ -359,7 +386,13 @@
+       }
+     }
+     onStarted: root.pendingVersions = ({})
+-    onExited: root.versions = root.pendingVersions
++    onExited: {
++      var digest = root.mapDigest(root.pendingVersions)
++      if (digest !== root.versionsDigest) {
++        root.versionsDigest = digest
++        root.versions = root.pendingVersions
++      }
++    }
+   }
+ 
+   // Coalesces bursts of app-list changes (a package install touches many
+@@ -370,6 +403,14 @@
+     onTriggered: root.scanIcons()
+   }
+ 
++  // Warm package versions once after shell startup so the first AppGrid open
++  // does not stall running `pacman -Qo` under proot.
++  Timer {
++    id: initialVersionWarmup
++    interval: 8000
++    onTriggered: root.refreshVersions(false)
++  }
++
+   FileView {
+     path: root.home + "/.local/state/omarchy/current/icons.revision"
+     watchChanges: true
+@@ -447,6 +488,7 @@
+     function onValuesChanged() {
+       root.refreshDesktopEntries()
+       root.refreshIcons()
++      root.versionsDirty = true
+       root.appsChanged()
+     }
+   }
+@@ -454,5 +496,6 @@
+   Component.onCompleted: {
+     desktopEntryScan.running = true
+     root.refreshIcons()
++    initialVersionWarmup.start()
+   }
+ }
+--- a/shell/shell.qml	2026-12-11 18:36:05.859590465 +0700
++++ b/shell/shell.qml	2026-12-11 18:36:07.227086976 +0700
+@@ -1472,10 +1472,11 @@
+   function callIfLoaded(pluginId, method, arg) {
+     var id = shell.pluginRegistry.resolveEnabledId(pluginId)
+     var loader = panelLoaders[id]
+-    if (!loader || !loader.item) return "unknown"
+-    if (typeof loader.item[method] !== "function") return "unknown"
++    var target = (loader && loader.item) ? loader.item : serviceFor(id)
++    if (!target) return "unknown"
++    if (typeof target[method] !== "function") return "unknown"
+     try {
+-      var result = loader.item[method](arg)
++      var result = arg === undefined ? target[method]() : target[method](arg)
+       return result === undefined || result === null ? "ok" : String(result)
+     } catch (e) {
+       console.warn("plugin " + id + " " + method + "() threw:", e)

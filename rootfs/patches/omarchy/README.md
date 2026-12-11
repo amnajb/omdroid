@@ -92,3 +92,18 @@ under `OMARCHY_PROOT=1` until `Commons.Startup.ready` flips true (with a 10 s sa
 fallback timer and `OMDROID_DEFER_SERVICES=0` opt-out), so background, bar, dock and
 notifications draw the first frame without waiting on synchronous QML compilation of
 optional services. Explicit on-demand `ensureService(id)` calls still load immediately.
+
+### `0013-eliminate-menu-apps-hiccups.patch`
+
+Eliminates the `SUPER+SPACE > Apps` stutter and redundant shell rescans under proot:
+- `MenuModel.js`, `Menu.qml`, `shell.qml`, `Dock.qml`: dispatches zero-arg
+  `omarchy-shell <plugin> <method>` actions (such as `omarchy-shell omarchy.dock apps`)
+  in-process through `shell.callIfLoaded()` (extended to check `serviceFor(id)` as well
+  as `panelLoaders`), saving ~350 ms and a `bash` + `qs ipc` fork on every transition.
+- `Menu.qml`, `AppGrid.qml`, `AppLibrary.qml`: stops re-running the ~500 ms icon-tree
+  `find | awk` scan and the ~420 ms `omarchy-launch-versions` (`pacman -Qo`) scan on
+  every Menu or AppGrid open. Icons stay change-driven (`DesktopEntries` and
+  `icons.revision`), versions warm once 8 s after shell startup and refresh on grid close
+  at most every 10 minutes (or after desktop-entry changes), and `onExited` skips
+  reassigning `iconIndex` / `versions` when their deterministic digest is unchanged so
+  scrolling never hits a QML binding storm.
