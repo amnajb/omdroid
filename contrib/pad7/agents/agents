@@ -1,48 +1,75 @@
 #!/usr/bin/env python3
-"""agents — every Claude Code / codex session on every box, in one list.
+"""agents — every Claude Code / codex / Agy session across all boxes + local tablet, in one list.
 
-  agents            picker (fzf): state, box, agent, project, herdr or tmux location, age, last line.
-                    The preview shows that pane's screen live. Enter jumps there: focuses the
-                    box's window (opens it if needed) and focuses that herdr agent or tmux pane.
-                    Ctrl-R reload, Ctrl-A open every box that has an agent waiting or done.
+  agents            picker (fzf): state, box, agent, project, herdr or tmux location, age, summary.
+                    The preview shows that pane's recent output live (read-only).
+                    Enter: jump there (focuses the herdr agent or tmux pane and focuses/opens window).
+                    Ctrl-R: reload   Ctrl-A: open all waiting/done sessions
+                    Ctrl-P: confirm-gated prompt to a herdr agent (never fires without confirmation)
   agents ls         the same list as plain text (also when there is no terminal/fzf)
-  agents json       raw records
-  agents peek <box> <pane_id>    print a pane's screen (used by the preview)
-  agents go <box> <pane_id>      jump (used by Enter)
+  agents json       raw JSON records (one per line)
+  agents peek <box> <pane_id>           print a pane's recent output (read-only)
+  agents go <box> <pane_id> [session]   jump to agent pane + focus/open window
+  agents prompt <box> <pane_id>         interactive confirm-gated prompt to a herdr agent
 
-Agents inside herdr sessions are read from herdr itself (no hooks needed). Other states come
-from boxes-hook (boxes hooks install <box>): running, waiting (needs input),
-done, error, idle. Agent panes on a box without hooks show as "?" (found by process name).
-The tablet's own sessions are listed as "tablet" after `boxes hooks install --local`.
+Agents inside herdr sessions (both remote boxes AND local tablet) are read directly from
+herdr (no hooks needed). Other states come from boxes-hook (boxes hooks install <box>).
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 HOME = os.path.expanduser("~")
-HOSTS = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "boxes", "hosts")
-SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
-RPATH = 'PATH=$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH; '
+HOSTS = os.environ.get(
+    "BOXES_HOSTS",
+    os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "boxes", "hosts"),
+)
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]
+RPATH = 'PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"; '
 FMT = "#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_name}\t#{pane_current_command}\t#{pane_current_path}"
-REMOTE = RPATH + ('if [ -x ~/.local/bin/boxes-hook ]; then ~/.local/bin/boxes-hook agents; '
-                  'else tmux list-panes -a -F "RAW\t%s" 2>/dev/null; fi; ' % FMT +
-                  # herdr keeps its own agent states: one line per running session.
-                  'command -v herdr >/dev/null 2>&1 && herdr session list 2>/dev/null | tail -n +2 | '
-                  'while read -r n st _; do [ "$st" = running ] || continue; '
-                  'if [ "$n" = default ]; then j=$(herdr agent list 2>/dev/null); '
-                  'else j=$(herdr --session "$n" agent list 2>/dev/null); fi; '
-                  'printf "HERDR\t%s\t%s\n" "$n" "$j"; done')
-# herdr's agent_status -> the states used here
-HERDR_STATE = {"working": "running", "running": "running", "busy": "running", "blocked": "waiting",
-               "waiting": "waiting", "needs_input": "waiting", "done": "done", "completed": "done",
-               "error": "error", "failed": "error", "idle": "idle"}
+
+HERDR_COLLECT_SH = (
+    'if command -v herdr >/dev/null 2>&1; then '
+    '  sj=$(herdr session list --json 2>/dev/null || true); '
+    '  if [ -n "$sj" ] && command -v python3 >/dev/null 2>&1; then '
+    '    sessions=$(python3 -c \'import json,sys\ntry:\n  for s in json.loads(sys.argv[1]).get("sessions",[]):\n    if s.get("running"): print(s.get("name",""))\nexcept Exception: pass\' "$sj"); '
+    '  else '
+    '    sessions=$(herdr session list 2>/dev/null | tail -n +2 | awk \'$2=="running"{print $1}\'); '
+    '  fi; '
+    '  for n in $sessions; do '
+    '    if [ "$n" = default ]; then j=$(herdr agent list 2>/dev/null || true); '
+    '    else j=$(herdr --session "$n" agent list 2>/dev/null || true); fi; '
+    '    [ -n "$j" ] && printf "HERDR\t%s\t%s\n" "$n" "$(printf \'%s\' "$j" | tr \'\\n\' \' \')"; '
+    '  done; '
+    'fi'
+)
+
+REMOTE = RPATH + (
+    'if [ -x ~/.local/bin/boxes-hook ]; then ~/.local/bin/boxes-hook agents; '
+    'else tmux list-panes -a -F "RAW\t%s" 2>/dev/null; fi; ' % FMT
+) + HERDR_COLLECT_SH
+
+# herdr's agent_status -> normalized states
+HERDR_STATE = {
+    "working": "running", "running": "running", "busy": "running",
+    "blocked": "waiting", "waiting": "waiting", "needs_input": "waiting",
+    "done": "done", "completed": "done",
+    "error": "error", "failed": "error", "idle": "idle",
+}
 ORDER = {"waiting": 0, "error": 1, "done": 2, "running": 3, "idle": 4, "unknown": 5}
-MARK = {"waiting": "\033[33m? waiting\033[0m", "error": "\033[31m! error  \033[0m", "done": "\033[32m+ done   \033[0m",
-        "running": "\033[36m> running\033[0m", "idle": "  idle   ", "unknown": "  ?      "}
+MARK = {
+    "waiting": "\033[33m? waiting\033[0m",
+    "error": "\033[31m! error  \033[0m",
+    "done": "\033[32m+ done   \033[0m",
+    "running": "\033[36m> running\033[0m",
+    "idle": "  idle   ",
+    "unknown": "  ?      ",
+}
 LOCAL = os.environ.get("BOXES_LOCAL_NAME", "tablet")
 
 
@@ -65,8 +92,11 @@ def parse(box, text):
         if line.startswith("RAW\t"):
             f = line.split("\t")[1:]
             if len(f) == 7 and f[5].startswith(("claude", "codex")):
-                recs.append({"agent": f[5], "state": "unknown", "pane_id": f[0], "session": f[1], "window": f[2],
-                             "pane": f[3], "wname": f[4], "cwd": f[6], "ts": 0})
+                recs.append({
+                    "agent": f[5], "mux": "tmux", "state": "unknown", "pane_id": f[0],
+                    "session": f[1], "window": f[2], "pane": f[3], "wname": f[4],
+                    "cwd": f[6], "ts": 0,
+                })
         elif line.startswith("HERDR\t"):
             f = line.split("\t", 2)
             try:
@@ -74,14 +104,26 @@ def parse(box, text):
             except (ValueError, KeyError, TypeError):
                 found = []
             for a in found:
-                recs.append({"agent": a.get("agent") or "?", "mux": "herdr", "session": f[1],
-                             "state": HERDR_STATE.get(str(a.get("agent_status")), "unknown"),
-                             "pane_id": "herdr:%s:%s" % (f[1], a.get("pane_id") or ""), "pane": a.get("pane_id") or "",
-                             "cwd": a.get("foreground_cwd") or a.get("cwd") or "", "ts": 0,
-                             "summary": a.get("terminal_title_stripped") or a.get("name") or ""})
+                aname = str(a.get("name") or "").strip()
+                title = str(a.get("terminal_title_stripped") or "").strip()
+                summary = f"[{aname}] {title}" if (aname and title and aname.lower() not in title.lower()) else (title or aname)
+                recs.append({
+                    "agent": a.get("agent") or "?",
+                    "name": aname,
+                    "mux": "herdr",
+                    "session": f[1],
+                    "state": HERDR_STATE.get(str(a.get("agent_status")), "unknown"),
+                    "pane_id": "herdr:%s:%s" % (f[1], a.get("pane_id") or ""),
+                    "pane": a.get("pane_id") or "",
+                    "cwd": a.get("foreground_cwd") or a.get("cwd") or "",
+                    "ts": 0,
+                    "summary": summary,
+                })
         elif line.startswith("{"):
             try:
-                recs.append(json.loads(line))
+                rec = json.loads(line)
+                rec.setdefault("mux", "tmux")
+                recs.append(rec)
             except ValueError:
                 pass
     for r in recs:
@@ -92,16 +134,22 @@ def parse(box, text):
 def fetch(box):
     try:
         if box == LOCAL:
+            out_chunks = []
             hook = shutil.which("boxes-hook") or os.path.join(HOME, ".local", "bin", "boxes-hook")
-            if not os.path.exists(hook):
-                return []
-            p = subprocess.run([hook, "agents"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               timeout=8, universal_newlines=True)
-        else:
-            p = subprocess.run(SSH + [box, REMOTE], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               stdin=subprocess.DEVNULL, timeout=12, universal_newlines=True)
-        if box != LOCAL and p.returncode == 255:
-            return [{"box": box, "agent": "-", "state": "unknown", "unreachable": True}]
+            if os.path.exists(hook):
+                p = subprocess.run([hook, "agents"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   timeout=6, universal_newlines=True)
+                out_chunks.append(p.stdout)
+            if shutil.which("herdr"):
+                p2 = subprocess.run(["bash", "-c", HERDR_COLLECT_SH], stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, timeout=6, universal_newlines=True)
+                out_chunks.append(p2.stdout)
+            return parse(box, "\n".join(out_chunks))
+        p = subprocess.run(SSH + [box, REMOTE], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           stdin=subprocess.DEVNULL, timeout=10, universal_newlines=True)
+        if p.returncode == 255:
+            auth = "permission denied" in p.stderr.lower() or "publickey" in p.stderr.lower()
+            return [{"box": box, "agent": "-", "state": "unknown", "unreachable": True, "auth_failed": auth}]
         return parse(box, p.stdout)
     except (OSError, subprocess.SubprocessError):
         return [{"box": box, "agent": "-", "state": "unknown", "unreachable": True}]
@@ -124,7 +172,8 @@ def age(ts):
 
 def line(r, color=True):
     if r.get("unreachable"):
-        return "  offline   %-10s (no answer over ssh)" % r["box"]
+        reason = "auth rejected (boxes key %s)" % r["box"] if r.get("auth_failed") else "no answer over ssh"
+        return "  offline   %-10s (%s)" % (r["box"], reason)
     st = r.get("state", "unknown")
     mark = MARK.get(st, MARK["unknown"]) if color else "%-9s" % st
     if r.get("mux") == "herdr":
@@ -132,24 +181,39 @@ def line(r, color=True):
     else:
         where = "%s:%s.%s" % (r.get("session", ""), r.get("window", ""), r.get("pane", "")) if r.get("pane_id") else "-"
     proj = os.path.basename(str(r.get("cwd") or "").rstrip("/")) or "?"
-    return "%s  %-10s %-7s %-20s %-18s %4s  %s" % (mark, r["box"][:10], str(r.get("agent"))[:7], proj[:20], where[:18],
-                                                age(r.get("ts")), " ".join(str(r.get("summary") or "").split())[:70])
+    return "%s  %-10s %-7s %-18s %-18s %4s  %s" % (
+        mark, r["box"][:10], str(r.get("agent"))[:7], proj[:18], where[:18],
+        age(r.get("ts")), " ".join(str(r.get("summary") or "").split())[:70],
+    )
 
 
-def herdr_cmd(pane, verb):
-    """'herdr:<session>:<pane>' -> the herdr command line for that pane, or None."""
-    if not pane.startswith("herdr:"):
+def parse_herdr_pane(pane):
+    """'herdr:<session>:<pane>' -> (session, pane_id) or None."""
+    if not pane or not pane.startswith("herdr:"):
         return None
-    _, sess, target = pane.replace("'", "").split(":", 2)
-    return "herdr %sagent %s '%s'" % ("" if sess == "default" else "--session '%s' " % sess, verb, target), sess
+    parts = pane.split(":", 2)
+    if len(parts) != 3 or not parts[1] or not parts[2]:
+        return None
+    return parts[1], parts[2]
+
+
+def herdr_shell_cmd(sess, verb, target, extra_args=()):
+    parts = ["herdr"]
+    if sess != "default":
+        parts += ["--session", sess]
+    parts += ["agent", verb, target, *extra_args]
+    return " ".join(shlex.quote(x) for x in parts)
 
 
 def peek(box, pane):
-    h = herdr_cmd(pane, "read")
-    if h:
-        cmd = "%s --source visible 2>/dev/null | tail -n 45" % h[0]
+    hp = parse_herdr_pane(pane)
+    if hp:
+        sess, target = hp
+        recent = herdr_shell_cmd(sess, "read", target, ("--source", "recent", "--lines", "45"))
+        visible = herdr_shell_cmd(sess, "read", target, ("--source", "visible"))
+        cmd = f"({recent} 2>/dev/null || {visible} 2>/dev/null) | tail -n 45"
     else:
-        cmd = "tmux capture-pane -p -e -t '%s' 2>/dev/null | tail -n %d" % (pane.replace("'", ""), 45)
+        cmd = "tmux capture-pane -p -e -t %s 2>/dev/null | tail -n 45" % shlex.quote(pane)
     if box == LOCAL:
         subprocess.call(["bash", "-c", cmd])
     else:
@@ -160,8 +224,9 @@ def focus_title(title, exact=False):
     try:
         out = subprocess.run(["hyprctl", "clients", "-j"], stdout=subprocess.PIPE, timeout=3).stdout
         cl = json.loads(out)
-        addr = next((c["address"] for c in cl if c.get("title") == title), None) or (None if exact else
-            next((c["address"] for c in cl if str(c.get("title", "")).startswith(title + " · ")), None))
+        addr = next((c["address"] for c in cl if c.get("title") == title), None) or (
+            None if exact else next((c["address"] for c in cl if str(c.get("title", "")).startswith(title + " · ")), None)
+        )
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
     if not addr:
@@ -173,23 +238,35 @@ def focus_title(title, exact=False):
 
 
 def go(box, pane, session=""):
-    """Show the pane: on the box, switch an attached tmux client to it (a box window may sit in
-    another session), then bring that box's window forward, opening it if there is none."""
-    h = herdr_cmd(pane or "", "focus")
-    if h and box != LOCAL:
-        # herdr: focus the agent in its session, then the window attached to that session.
-        subprocess.call(SSH + [box, RPATH + h[0]], stdin=subprocess.DEVNULL,
+    """Focus the agent pane (Herdr or tmux) and bring its box window forward, opening if needed."""
+    hp = parse_herdr_pane(pane or "")
+    if hp:
+        sess, target = hp
+        cmd = herdr_shell_cmd(sess, "focus", target)
+        if box == LOCAL:
+            subprocess.call(["bash", "-c", cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if not focus_title("box: %s · %s" % (LOCAL, sess), exact=True):
+                b = shutil.which("boxes") or os.path.join(HOME, ".local", "bin", "boxes")
+                if os.path.exists(b):
+                    subprocess.call([b, "local", sess])
+                    time.sleep(1)
+            return 0
+        subprocess.call(SSH + [box, RPATH + cmd], stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if not focus_title("box: %s · %s" % (box, h[1]), exact=True):
+        if not focus_title("box: %s · %s" % (box, sess), exact=True):
             b = shutil.which("boxes") or os.path.join(HOME, ".local", "bin", "boxes")
             if os.path.exists(b):
-                subprocess.call([b, "%s:%s" % (box, h[1])])
+                subprocess.call([b, "%s:%s" % (box, sess)])
                 time.sleep(1)
         return 0
+
     has = pane and pane != "-"
-    sel = ("c=$(tmux list-clients -F '#{client_name}' 2>/dev/null | head -1); "
-           "[ -n \"$c\" ] && tmux switch-client -c \"$c\" -t '%s' 2>/dev/null; "
-           "tmux select-window -t '%s' \\; select-pane -t '%s'" % (pane, pane, pane)) if has else ""
+    qp = shlex.quote(pane) if has else ""
+    sel = (
+        "c=$(tmux list-clients -F '#{client_name}' 2>/dev/null | head -1); "
+        "[ -n \"$c\" ] && tmux switch-client -c \"$c\" -t %s 2>/dev/null; "
+        "tmux select-window -t %s \\; select-pane -t %s" % (qp, qp, qp)
+    ) if has else ""
     if box == LOCAL:
         return subprocess.call(["bash", "-c", sel]) if sel else 0
     if sel:
@@ -197,11 +274,52 @@ def go(box, pane, session=""):
     if not focus_title("box: " + box):
         b = shutil.which("boxes") or os.path.join(HOME, ".local", "bin", "boxes")
         if os.path.exists(b):
-            subprocess.call([b, box + (":" + session if session else "")])
+            subprocess.call([b, "--tmux", box + (":" + session if session else "")])
             time.sleep(1)
         else:
             print("agents: no window titled 'box: %s' and boxes is not installed" % box, file=sys.stderr)
     return 0
+
+
+def prompt_agent(box, pane, text=None, assume_yes=False):
+    """Confirm-gated prompt submission to a Herdr agent (never sends silently by default)."""
+    hp = parse_herdr_pane(pane or "")
+    if not hp:
+        print("agents prompt: only Herdr agents support direct prompting (use Enter to jump to tmux).", file=sys.stderr)
+        return 1
+    sess, target = hp
+    if text is None:
+        if not sys.stdin.isatty():
+            print("agents prompt: interactive terminal required (or pass message + --yes).", file=sys.stderr)
+            return 2
+        print(f"\nTarget Herdr agent: {box} / session={sess} / pane={target}")
+        try:
+            text = input("Prompt (blank to cancel): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled.")
+            return 0
+        if not text:
+            print("Cancelled.")
+            return 0
+    if not assume_yes:
+        if not sys.stdin.isatty():
+            print("agents prompt: pass --yes in non-interactive mode.", file=sys.stderr)
+            return 2
+        print(f"About to send to {box}:{sess} ({target}): {text}")
+        try:
+            ans = input("Send prompt? [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled.")
+            return 0
+        if ans not in ("y", "yes"):
+            print("Cancelled.")
+            return 0
+    cmd = herdr_shell_cmd(sess, "prompt", target, (text,))
+    if box == LOCAL:
+        rc = subprocess.call(["bash", "-c", cmd])
+    else:
+        rc = subprocess.call(SSH + [box, RPATH + cmd], stdin=subprocess.DEVNULL)
+    return rc
 
 
 def main(argv):
@@ -212,8 +330,13 @@ def main(argv):
         return 0
     if cmd == "peek" and len(argv) == 3:
         return peek(argv[1], argv[2])
-    if cmd == "go" and len(argv) == 3:
-        return go(argv[1], argv[2])
+    if cmd == "go" and len(argv) >= 3:
+        return go(argv[1], argv[2], argv[3] if len(argv) >= 4 else "")
+    if cmd == "prompt" and len(argv) >= 3:
+        yes = "--yes" in argv[3:]
+        rest = [a for a in argv[3:] if a != "--yes"]
+        msg = " ".join(rest) if rest else None
+        return prompt_agent(argv[1], argv[2], text=msg, assume_yes=yes)
     if cmd == "json":
         for r in collect():
             print(json.dumps(r))
@@ -227,25 +350,30 @@ def main(argv):
         for r in recs:
             print(line(r, color=sys.stdout.isatty()))
         if not recs:
-            print("No agent sessions found. Set up a box with: boxes hooks install <box>")
+            print("No agent sessions found. Start herdr or run: boxes hooks install <box>")
         return 0
-    q = "'%s'" % me.replace("'", "'\\''")
-    p = subprocess.run(["fzf", "--ansi", "--delimiter=\t", "--with-nth=4..", "--reverse", "--height=100%", "--no-sort",
-                        "--prompt=agent> ", "--expect=ctrl-a",
-                        "--header=Enter: jump   Ctrl-R: reload   Ctrl-A: open all waiting/done",
-                        "--bind", "start:reload(%s rows)" % q, "--bind", "ctrl-r:reload(%s rows)" % q,
-                        "--preview", "%s peek {1} {2}" % q, "--preview-window=down,60%,follow"],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, universal_newlines=True)
+    q = shlex.quote(me)
+    p = subprocess.run([
+        "fzf", "--ansi", "--delimiter=\t", "--with-nth=4..", "--reverse", "--height=100%", "--no-sort",
+        "--prompt=agent> ", "--expect=ctrl-a,ctrl-p",
+        "--header=Enter: jump   Ctrl-P: prompt (confirm)   Ctrl-R: reload   Ctrl-A: open all waiting/done",
+        "--bind", "start:reload(%s rows)" % q, "--bind", "ctrl-r:reload(%s rows)" % q,
+        "--preview", "%s peek {1} {2}" % q, "--preview-window=down,60%,follow",
+    ], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, universal_newlines=True)
     out = p.stdout.split("\n")
-    if out and out[0] == "ctrl-a":
+    key = out[0] if out else ""
+    if key == "ctrl-a":
         seen = set()
         for r in collect():
-            if r.get("state") in ("waiting", "done", "error") and r["box"] not in seen and r["box"] != LOCAL:
-                seen.add(r["box"])
+            sess_key = (r["box"], r.get("session") or "")
+            if r.get("state") in ("waiting", "done", "error") and sess_key not in seen:
+                seen.add(sess_key)
                 go(r["box"], r.get("pane_id") or "-", r.get("session") or "")
         return 0
     if p.returncode == 0 and len(out) > 1 and out[1]:
         f = out[1].split("\t")
+        if key == "ctrl-p":
+            return prompt_agent(f[0], f[1])
         return go(f[0], f[1], f[2] if len(f) > 2 else "")
     return 0
 

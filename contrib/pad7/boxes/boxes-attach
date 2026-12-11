@@ -1,63 +1,47 @@
 #!/bin/bash
-# boxes-attach <box> [session] — plain SSH into a box, reconnecting automatically when the
-# link drops. No tmux is started. Once connected, the box asks which of ITS herdr sessions
-# to resume (https://herdr.dev):
+# boxes-attach [--mode auto|herdr-ssh|herdr-remote|tmux|shell] <box> [session]
 #
-#   no session given   menu on the box: its herdr sessions, a new one, or a plain shell.
-#                      A box without herdr goes straight to a login shell.
-#   session given      resume that herdr session, creating it if missing (boxes mybox:api)
-#   BOXES_HERDR=off    plain login shell, no question asked
+# Connects a terminal window to a box over Tailscale with automatic reconnect after
+# tablet sleep or Wi-Fi drops. Tailored for Herdr (https://herdr.dev) while preserving
+# clean tmux and plain-shell fallbacks for boxes without Herdr.
 #
-# After a dropped link the same choice is resumed without asking again. Detaching from herdr
-# or leaving the shell ends the window.
-b=${1:?usage: boxes-attach <box> [session]}
+# Modes:
+#   auto          (default) uses remote Herdr when installed on the box, falls back to
+#                 tmux if tmux is installed, else plain login shell.
+#   herdr-ssh     SSH PTY into the box; box-side menu shows Herdr sessions with live
+#                 agent status badges, new session, tmux, or plain shell. Resumes the
+#                 chosen session automatically after a dropped link without asking again.
+#   herdr-remote  native `herdr --remote <box> --session <s>` from the tablet (local
+#                 keybindings via BOXES_HERDR_KEYBINDINGS=local|server; auto-reconnect).
+#   tmux          attach/pick a remote tmux session (`tmux new -A -s <s>`).
+#   shell         plain login shell (same as BOXES_HERDR=off or session "-").
+#
+# Session shortcuts:
+#   boxes mybox:omdroid   resume/create Herdr session "omdroid" directly
+#   boxes mybox:-         plain login shell
+#   boxes mybox:tmux      jump straight to tmux on that box
+set -uo pipefail
+
+mode=${BOXES_MODE:-auto}
+while (($#)); do
+  case $1 in
+    --mode) mode=${2:?boxes-attach: --mode needs a value}; shift 2 ;;
+    --mode=*) mode=${1#--mode=}; shift ;;
+    --) shift; break ;;
+    -*) echo "boxes-attach: unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+
+b=${1:?usage: boxes-attach [--mode MODE] <box> [session]}
 s=${2:-${BOXES_SESSION:-}}
-[[ ${BOXES_HERDR:-on} == off ]] && s=-
+[[ ${BOXES_HERDR:-on} == off ]] && mode=shell
+[[ $s == "-" ]] && { mode=shell; s=""; }
+[[ $s == "tmux" ]] && { mode=tmux; s=""; }
+
 printf '\033]0;box: %s\007' "$b"
-
-# Runs on the box, on the SSH connection's own terminal. bash 3.2 compatible (macOS).
-# $1 box name (window title)   $2 session, "-" for a shell, "" to ask   $3 choice file
-read -r -d '' REMOTE <<'REMOTE_EOF'
-PATH=$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH
-box=$1 want=$2 memo=$HOME/.cache/boxes/$3
-shell() { rm -f "$memo"; exec "${SHELL:-bash}" -l; }
-command -v herdr >/dev/null 2>&1 || shell
-[ -z "$want" ] && [ -r "$memo" ] && want=$(cat "$memo")
-if [ -z "$want" ]; then
-  names=() i=0
-  printf '\n  herdr sessions on %s\n\n' "$box"
-  while read -r name status _; do
-    [ -n "$name" ] || continue
-    names[$i]=$name; i=$((i + 1))
-    printf '   %2d) %-20s %s\n' "$i" "$name" "$status"
-  done <<LIST
-$(herdr session list 2>/dev/null | tail -n +2)
-LIST
-  printf '    n) new session\n    s) plain shell\n\n'
-  while [ -z "$want" ]; do
-    if [ "$i" -gt 0 ]; then prompt="resume which? [1] "; else prompt="no sessions yet: n or s? [n] "; fi
-    read -r -p "$prompt" pick || exit 0
-    [ -n "$pick" ] || { if [ "$i" -gt 0 ]; then pick=1; else pick=n; fi; }
-    case $pick in
-      s|S) want=- ;;
-      n|N) read -r -p "new session name: " want || exit 0 ;;
-      *[!0-9]*) for name in "${names[@]}"; do [ "$name" = "$pick" ] && want=$name; done ;;
-      *) [ "$pick" -ge 1 ] && [ "$pick" -le "$i" ] && want=${names[$((pick - 1))]} ;;
-    esac
-  done
-fi
-[ "$want" = - ] && shell
-mkdir -p "$HOME/.cache/boxes" && printf '%s\n' "$want" > "$memo"   # a reconnect resumes this
-printf '\033]0;box: %s \302\267 %s\007' "$box" "$want"
-if [ "$want" = default ]; then herdr; else herdr --session "$want"; fi
-rc=$?
-rm -f "$memo"
-exit $rc
-REMOTE_EOF
-
-# The script travels base64-encoded so the box's login shell (bash, zsh, fish) never parses it.
-token="$(hostname 2>/dev/null || echo tablet)-$$"
-remote="bash -c \"\$(echo $(printf '%s' "$REMOTE" | base64 -w0) | base64 -d)\" boxes $(printf '%q' "$b") $(printf '%q' "$s") $(printf '%q' "$token")"
+P='PATH=$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH'
+valid_sess='^[A-Za-z0-9._-]+$'
 
 # TCP fallback for alerts (boxes hooks mode <box> tcp): forward the tablet's boxes-notifyd.
 fwd=()
@@ -65,18 +49,268 @@ if [[ -e ${XDG_CONFIG_HOME:-$HOME/.config}/boxes/notify-tcp ]]; then
   port=${BOXES_NOTIFY_PORT:-47177}
   fwd=(-o ExitOnForwardFailure=no -R "127.0.0.1:$port:127.0.0.1:$port")
   d=$(dirname "$(readlink -f "$0")")
-  [[ -x $d/boxes-notifyd ]] && (setsid -f "$d/boxes-notifyd" </dev/null >/dev/null 2>&1 &)  # exits by itself if one is running
+  [[ -x $d/boxes-notifyd ]] && (setsid -f "$d/boxes-notifyd" </dev/null >/dev/null 2>&1 &)
 fi
 
-tries=0
-while :; do
-  start=$SECONDS
-  TERM=xterm-256color ${BOXES_SSH:-ssh -t} "${fwd[@]}" "$b" "$remote"   # foot's TERM is unknown on most servers
-  rc=$?
-  [[ $rc -eq 0 ]] && exit 0                       # detached or logged out on purpose
-  (( SECONDS - start > 30 )) && tries=0           # it was up for a while: fresh backoff
-  tries=$((tries + 1)); wait=$(( tries < 5 ? tries * 2 : 10 ))
-  [[ $rc -eq 255 ]] || echo
-  printf '\033[33m[%s] connection lost (rc %s). Reconnecting in %ss — Ctrl-C to stop.\033[0m\n' "$b" "$rc" "$wait"
-  sleep "$wait" || exit 130
-done
+# --- Mode 1: Native `herdr --remote` from the tablet ----------------------------------
+attach_herdr_remote() {
+  if ! command -v herdr >/dev/null 2>&1; then
+    echo "boxes-attach: local herdr not found; falling back to herdr-ssh" >&2
+    mode=herdr-ssh
+    return 1
+  fi
+  local want=$s
+  if [[ -z $want ]]; then
+    local list
+    list=$(TERM=xterm-256color ssh -o BatchMode=yes -o ConnectTimeout=5 "$b" "$P; herdr session list --json 2>/dev/null || herdr session list 2>/dev/null" 2>/dev/null || true)
+    if [[ -n $list ]]; then
+      local parsed
+      parsed=$(python3 - "$list" <<'PY' 2>/dev/null || true
+import json, sys
+raw = sys.argv[1].strip()
+if raw.startswith("{"):
+    d = json.loads(raw)
+    for s in d.get("sessions", []):
+        st = "running" if s.get("running") else "stopped"
+        print(f"{s.get('name','')}  ({st})")
+else:
+    for line in raw.splitlines()[1:]:
+        p = line.split()
+        if len(p) >= 2:
+            print(f"{p[0]}  ({p[1]})")
+PY
+)
+      local count
+      count=$(printf '%s\n' "$parsed" | grep -c . || true)
+      if (( count == 0 )); then
+        want=default
+      elif (( count == 1 )); then
+        want=$(printf '%s\n' "$parsed" | awk '{print $1}')
+      elif command -v fzf >/dev/null 2>&1; then
+        local chosen
+        chosen=$({ printf '%s\n' "$parsed"; printf '+ new session\n'; printf '↳ remote SSH fallback\n'; } |
+          fzf --reverse --height=100% --prompt="$b herdr> " --header='Enter: attach  Esc: default')
+        case $chosen in
+          "+ new session")
+            read -r -p "new herdr session name: " want || exit 0
+            [[ $want =~ $valid_sess ]] || { echo "invalid session name: $want" >&2; exit 1; } ;;
+          "↳ remote SSH fallback")
+            mode=herdr-ssh; return 1 ;;
+          "") want=default ;;
+          *) want=$(printf '%s\n' "$chosen" | awk '{print $1}') ;;
+        esac
+      else
+        want=$(printf '%s\n' "$parsed" | head -1 | awk '{print $1}')
+      fi
+    else
+      want=default
+    fi
+  fi
+  [[ -n $want ]] || want=default
+  printf '\033]0;box: %s · %s\007' "$b" "$want"
+  local kb=${BOXES_HERDR_KEYBINDINGS:-local}
+  local args=(--remote "$b" --remote-keybindings "$kb")
+  [[ $want != default ]] && args+=(--session "$want")
+
+  local tries=0 start rc wait
+  while :; do
+    start=$SECONDS
+    herdr "${args[@]}"
+    rc=$?
+    [[ $rc -eq 0 ]] && exit 0
+    (( SECONDS - start > 30 )) && tries=0
+    tries=$((tries + 1)); wait=$(( tries < 5 ? tries * 2 : 10 ))
+    echo
+    printf '\033[33m[%s herdr:%s] disconnected (rc %s). Reconnecting in %ss — Ctrl-C to stop.\033[0m\n' "$b" "$want" "$rc" "$wait"
+    sleep "$wait" || exit 130
+  done
+}
+
+# --- Mode 2: tmux attach --------------------------------------------------------------
+attach_tmux() {
+  local want=$s
+  if [[ -z $want ]]; then
+    local list count
+    list=$(TERM=xterm-256color ssh -o BatchMode=yes -o ConnectTimeout=5 "$b" "$P; tmux ls -F '#{session_name}  (#{session_windows} win#{?session_attached, · attached,})' 2>/dev/null" || true)
+    count=$(printf '%s\n' "$list" | grep -c . || true)
+    if (( count == 0 )); then
+      want=main
+    elif (( count == 1 )); then
+      want=$(printf '%s\n' "$list" | awk '{print $1}')
+    elif command -v fzf >/dev/null 2>&1; then
+      local pick
+      pick=$({ printf '%s\n' "$list"; echo "+ new session"; } |
+        fzf --reverse --height=100% --prompt="$b tmux> " --header='Enter: attach  Esc: first' |
+        awk '{print ($1=="+") ? "+" : $1}')
+      if [[ $pick == "+" ]]; then
+        read -r -p "new tmux session name: " want || exit 0
+      else
+        want=${pick:-main}
+      fi
+    else
+      want=$(printf '%s\n' "$list" | head -1 | awk '{print $1}')
+    fi
+  fi
+  [[ -n $want ]] || want=main
+  printf '\033]0;box: %s · %s\007' "$b" "$want"
+  local rcmd="$P; command -v tmux >/dev/null 2>&1 && exec tmux new -A -s $(printf '%q' "$want") || exec \${SHELL:-bash} -l"
+  local tries=0 start rc wait
+  while :; do
+    start=$SECONDS
+    TERM=xterm-256color ${BOXES_SSH:-ssh -t} "${fwd[@]}" "$b" "$rcmd"
+    rc=$?
+    [[ $rc -eq 0 ]] && exit 0
+    (( SECONDS - start > 30 )) && tries=0
+    tries=$((tries + 1)); wait=$(( tries < 5 ? tries * 2 : 10 ))
+    [[ $rc -eq 255 ]] || echo
+    printf '\033[33m[%s tmux:%s] connection lost (rc %s). Reconnecting in %ss — Ctrl-C to stop.\033[0m\n' "$b" "$want" "$rc" "$wait"
+    sleep "$wait" || exit 130
+  done
+}
+
+# --- Mode 3: Plain login shell --------------------------------------------------------
+attach_shell() {
+  printf '\033]0;box: %s · shell\007' "$b"
+  local tries=0 start rc wait
+  while :; do
+    start=$SECONDS
+    TERM=xterm-256color ${BOXES_SSH:-ssh -t} "${fwd[@]}" "$b" 'exec "${SHELL:-bash}" -l'
+    rc=$?
+    [[ $rc -eq 0 ]] && exit 0
+    (( SECONDS - start > 30 )) && tries=0
+    tries=$((tries + 1)); wait=$(( tries < 5 ? tries * 2 : 10 ))
+    [[ $rc -eq 255 ]] || echo
+    printf '\033[33m[%s] connection lost (rc %s). Reconnecting in %ss — Ctrl-C to stop.\033[0m\n' "$b" "$rc" "$wait"
+    sleep "$wait" || exit 130
+  done
+}
+
+# --- Mode 4: Remote SSH Herdr menu (auto / herdr-ssh) ---------------------------------
+attach_herdr_ssh() {
+  # Runs on the box over the SSH PTY. bash 3.2 compatible (macOS + Linux).
+  # Shows Herdr sessions with live agent counts, plus tmux fallback if Herdr is absent.
+  # $1 box name   $2 wanted session ("-"=shell, ""=menu)   $3 memo token   $4 mode ("auto"|"herdr-ssh")
+  local REMOTE
+  read -r -d '' REMOTE <<'REMOTE_EOF' || true
+PATH=$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH
+box=$1 want=$2 memo=$HOME/.cache/boxes/$3 reqmode=${4:-auto}
+find "$HOME/.cache/boxes" -type f -mtime +7 -delete 2>/dev/null || true
+run_shell() { rm -f "$memo"; exec "${SHELL:-bash}" -l; }
+run_tmux() {
+  rm -f "$memo"
+  tsess=${1:-main}
+  printf '\033]0;box: %s \302\267 %s\007' "$box" "$tsess"
+  exec tmux new -A -s "$tsess"
+}
+if ! command -v herdr >/dev/null 2>&1; then
+  if [ "$reqmode" = auto ] && [ "$want" != - ] && command -v tmux >/dev/null 2>&1; then
+    run_tmux "${want:-main}"
+  fi
+  run_shell
+fi
+[ -z "$want" ] && [ -r "$memo" ] && want=$(cat "$memo")
+if [ -z "$want" ]; then
+  names=() i=0
+  printf '\n  \033[1mherdr sessions on %s\033[0m\n\n' "$box"
+  sjson=$(herdr session list --json 2>/dev/null || true)
+  if [ -n "$sjson" ] && command -v python3 >/dev/null 2>&1; then
+    rows=$(python3 - "$sjson" <<'PY' 2>/dev/null || true
+import json, subprocess, sys
+data = json.loads(sys.argv[1])
+sessions = sorted(data.get("sessions", []), key=lambda s: (0 if s.get("running") else 1, 0 if s.get("default") else 1, s.get("name", "")))
+for s in sessions:
+    name = s.get("name", "")
+    if not name: continue
+    running = bool(s.get("running"))
+    badge = ""
+    if running:
+        cmd = ["herdr", "agent", "list"] if name == "default" else ["herdr", "--session", name, "agent", "list"]
+        try:
+            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=2, text=True)
+            agents = json.loads(out).get("result", {}).get("agents", [])
+            if agents:
+                st = {}
+                for a in agents:
+                    k = a.get("agent_status", "?")
+                    st[k] = st.get(k, 0) + 1
+                badge = f"[{len(agents)} agents: " + ", ".join(f"{v} {k}" for k, v in st.items()) + "]"
+        except Exception:
+            pass
+    print(f"{name}\t{'running' if running else 'stopped'}\t{badge}")
+PY
+)
+  else
+    rows=$(herdr session list 2>/dev/null | tail -n +2 | awk 'NF>=2{print $1 "\t" $2 "\t"}')
+  fi
+  while IFS=$'\t' read -r name status badge; do
+    [ -n "$name" ] || continue
+    names[$i]=$name; i=$((i + 1))
+    printf '   %2d) %-18s %-8s %s\n' "$i" "$name" "$status" "$badge"
+  done <<LIST
+$rows
+LIST
+  has_tmux=0
+  command -v tmux >/dev/null 2>&1 && has_tmux=1
+  printf '    n) new session\n'
+  [ "$has_tmux" = 1 ] && printf '    t) tmux session\n'
+  printf '    s) plain shell\n\n'
+  while [ -z "$want" ]; do
+    if [ "$i" -gt 0 ]; then prompt="resume which? [1] "; else prompt="no sessions yet: n or s? [n] "; fi
+    read -r -p "$prompt" pick || exit 0
+    [ -n "$pick" ] || { if [ "$i" -gt 0 ]; then pick=1; else pick=n; fi; }
+    case $pick in
+      s|S) want=- ;;
+      t|T) [ "$has_tmux" = 1 ] && run_tmux main ;;
+      n|N)
+        read -r -p "new session name: " cand || exit 0
+        case $cand in
+          ""|*[!A-Za-z0-9._-]*) printf '  invalid name (use letters, digits, . _ -)\n' ;;
+          *) want=$cand ;;
+        esac ;;
+      *[!0-9]*)
+        for name in "${names[@]}"; do [ "$name" = "$pick" ] && want=$name; done
+        [ -z "$want" ] && printf '  unknown choice: %s\n' "$pick" ;;
+      *)
+        if [ "$pick" -ge 1 ] 2>/dev/null && [ "$pick" -le "$i" ]; then
+          want=${names[$((pick - 1))]}
+        else
+          printf '  pick 1..%d, n, or s\n' "$i"
+        fi ;;
+    esac
+  done
+fi
+[ "$want" = - ] && run_shell
+mkdir -p "$HOME/.cache/boxes" && printf '%s\n' "$want" > "$memo"
+printf '\033]0;box: %s \302\267 %s\007' "$box" "$want"
+if [ "$want" = default ]; then herdr; else herdr --session "$want"; fi
+rc=$?
+# Keep memo on abnormal exit / SIGHUP so auto-reconnect resumes the same session without asking.
+[ "$rc" -eq 0 ] && rm -f "$memo"
+exit $rc
+REMOTE_EOF
+
+  local token remote
+  token="$(hostname 2>/dev/null || echo tablet)-$$"
+  remote="bash -c \"\$(echo $(printf '%s' "$REMOTE" | base64 -w0) | base64 -d)\" boxes $(printf '%q' "$b") $(printf '%q' "$s") $(printf '%q' "$token") $(printf '%q' "$mode")"
+
+  local tries=0 start rc wait
+  while :; do
+    start=$SECONDS
+    TERM=xterm-256color ${BOXES_SSH:-ssh -t} "${fwd[@]}" "$b" "$remote"
+    rc=$?
+    [[ $rc -eq 0 ]] && exit 0
+    (( SECONDS - start > 30 )) && tries=0
+    tries=$((tries + 1)); wait=$(( tries < 5 ? tries * 2 : 10 ))
+    [[ $rc -eq 255 ]] || echo
+    printf '\033[33m[%s] connection lost (rc %s). Reconnecting in %ss — Ctrl-C to stop.\033[0m\n' "$b" "$rc" "$wait"
+    sleep "$wait" || exit 130
+  done
+}
+
+case $mode in
+  herdr-remote) attach_herdr_remote || attach_herdr_ssh ;;
+  tmux) attach_tmux ;;
+  shell) attach_shell ;;
+  auto|herdr-ssh|herdr) attach_herdr_ssh ;;
+  *) echo "boxes-attach: unknown mode '$mode' (use auto|herdr-ssh|herdr-remote|tmux|shell)" >&2; exit 2 ;;
+esac

@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""boxes-fleet — parallel Herdr + tmux discovery, preview, status, and Hyprland focus helper.
+
+Used internally by `boxes` (and usable directly from the CLI):
+  boxes-fleet focus <box> [session]       focus an existing Hyprland window (exit 0=focused, 1=none)
+  boxes-fleet open-boxes                  print box names that currently have an open window
+  boxes-fleet preview <box>               render fzf preview (Herdr sessions, live agents, tmux)
+  boxes-fleet sessions [box] [--rows|--json]  list box:session entries across the fleet
+  boxes-fleet status [--json]             fleet-wide SSH, Herdr, and agent status table
+"""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+
+HOME = Path(os.environ.get("HOME", os.path.expanduser("~")))
+CONF = Path(os.environ.get("XDG_CONFIG_HOME") or str(HOME / ".config")) / "boxes"
+HOSTS = Path(os.environ.get("BOXES_HOSTS", str(CONF / "hosts")))
+LOCAL = os.environ.get("BOXES_LOCAL_NAME", "tablet")
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]
+RPATH = 'PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"; '
+
+HERDR_STATE = {
+    "working": "running",
+    "running": "running",
+    "busy": "running",
+    "blocked": "waiting",
+    "waiting": "waiting",
+    "needs_input": "waiting",
+    "done": "done",
+    "completed": "done",
+    "error": "error",
+    "failed": "error",
+    "idle": "idle",
+}
+
+STATE_BADGE = {
+    "waiting": "\033[33m? wait\033[0m",
+    "error": "\033[31m! err \033[0m",
+    "done": "\033[32m+ done\033[0m",
+    "running": "\033[36m> work\033[0m",
+    "idle": "  idle",
+    "unknown": "  ?   ",
+}
+
+REMOTE_PROBE = RPATH + r'''
+if command -v herdr >/dev/null 2>&1; then
+  printf 'HVER\t%s\n' "$(herdr --version 2>/dev/null | head -1)"
+  sjson=$(herdr session list --json 2>/dev/null || true)
+  if [ -n "$sjson" ]; then
+    printf 'HSESS_JSON\t%s\n' "$(printf '%s' "$sjson" | tr '\n' ' ')"
+  else
+    herdr session list 2>/dev/null | tail -n +2 | while read -r n st _; do
+      [ -n "$n" ] && printf 'HSESS_TXT\t%s\t%s\n' "$n" "$st"
+    done
+  fi
+  # Collect live agents for every running herdr session.
+  if [ -n "$sjson" ] && command -v python3 >/dev/null 2>&1; then
+    running=$(python3 -c 'import json,sys
+try:
+    d=json.loads(sys.argv[1])
+    for s in d.get("sessions",[]):
+        if s.get("running"): print(s.get("name",""))
+except Exception: pass' "$sjson")
+  else
+    running=$(herdr session list 2>/dev/null | tail -n +2 | awk '$2=="running"{print $1}')
+  fi
+  for n in $running; do
+    if [ "$n" = default ]; then
+      aj=$(herdr agent list 2>/dev/null || true)
+    else
+      aj=$(herdr --session "$n" agent list 2>/dev/null || true)
+    fi
+    [ -n "$aj" ] && printf 'HAGENTS\t%s\t%s\n' "$n" "$(printf '%s' "$aj" | tr '\n' ' ')"
+  done
+fi
+if command -v tmux >/dev/null 2>&1; then
+  tmux ls -F 'TMUX	#{session_name}	#{session_windows}	#{session_attached}' 2>/dev/null || true
+fi
+'''
+
+
+def read_hosts():
+    rows = []
+    if not HOSTS.is_file():
+        return rows
+    for line in HOSTS.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[0].startswith("#"):
+            continue
+        mode = parts[3] if len(parts) >= 4 else "auto"
+        rows.append({"name": parts[0], "user": parts[1], "addr": parts[2], "mode": mode})
+    return rows
+
+
+def tcp_open(addr, port=22, timeout=1.5):
+    try:
+        with socket.create_connection((addr, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def hypr_clients():
+    if not shutil.which("hyprctl"):
+        return []
+    try:
+        out = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=3, check=False)
+        if out.returncode != 0 or not out.stdout.strip():
+            return []
+        data = json.loads(out.stdout)
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+
+
+def open_box_windows():
+    """Return mapping box_name -> list of window titles matching `box: <name>...`."""
+    mapping = {}
+    for c in hypr_clients():
+        title = str(c.get("title") or "")
+        if not title.startswith("box: "):
+            continue
+        rest = title[5:]
+        box = rest.split(" · ", 1)[0].strip()
+        if box:
+            mapping.setdefault(box, []).append(title)
+    return mapping
+
+
+def focus_box_window(box, session=""):
+    clients = hypr_clients()
+    exact_target = f"box: {box} · {session}" if session else f"box: {box}"
+    prefix_target = f"box: {box} · "
+    addr = None
+    if session:
+        addr = next((c.get("address") for c in clients if c.get("title") == exact_target), None)
+    else:
+        addr = (
+            next((c.get("address") for c in clients if c.get("title") == exact_target), None)
+            or next((c.get("address") for c in clients if str(c.get("title") or "").startswith(prefix_target)), None)
+        )
+    if not addr:
+        return False
+    for args in ([f'hl.dsp.focus({{ window = "address:{addr}" }})'], ["focuswindow", f"address:{addr}"]):
+        if subprocess.call(["hyprctl", "dispatch", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+            return True
+    return False
+
+
+def parse_probe(name, text):
+    info = {
+        "box": name,
+        "reachable": True,
+        "auth_failed": False,
+        "herdr_version": "",
+        "herdr_sessions": [],
+        "agents": [],
+        "tmux_sessions": [],
+    }
+    sess_by_name = {}
+    for line in text.splitlines():
+        if line.startswith("HVER\t"):
+            info["herdr_version"] = line.split("\t", 1)[1].strip()
+        elif line.startswith("HSESS_JSON\t"):
+            raw = line.split("\t", 1)[1]
+            try:
+                data = json.loads(raw)
+                for s in data.get("sessions", []):
+                    sname = str(s.get("name") or "")
+                    if not sname:
+                        continue
+                    rec = {
+                        "name": sname,
+                        "running": bool(s.get("running")),
+                        "default": bool(s.get("default")),
+                        "agents": [],
+                    }
+                    sess_by_name[sname] = rec
+            except (ValueError, TypeError):
+                pass
+        elif line.startswith("HSESS_TXT\t"):
+            parts = line.split("\t")
+            if len(parts) >= 3 and parts[1] not in sess_by_name:
+                sess_by_name[parts[1]] = {
+                    "name": parts[1],
+                    "running": parts[2].strip() == "running",
+                    "default": parts[1] == "default",
+                    "agents": [],
+                }
+        elif line.startswith("HAGENTS\t"):
+            parts = line.split("\t", 2)
+            if len(parts) == 3:
+                sname = parts[1]
+                try:
+                    agents = json.loads(parts[2]).get("result", {}).get("agents", [])
+                except (ValueError, TypeError, AttributeError):
+                    agents = []
+                for a in agents:
+                    st = HERDR_STATE.get(str(a.get("agent_status") or ""), "unknown")
+                    arec = {
+                        "box": name,
+                        "session": sname,
+                        "agent": a.get("agent") or "?",
+                        "name": a.get("name") or "",
+                        "pane_id": a.get("pane_id") or "",
+                        "state": st,
+                        "cwd": a.get("foreground_cwd") or a.get("cwd") or "",
+                        "title": a.get("terminal_title_stripped") or "",
+                    }
+                    info["agents"].append(arec)
+                    if sname in sess_by_name:
+                        sess_by_name[sname]["agents"].append(arec)
+        elif line.startswith("TMUX\t"):
+            parts = line.split("\t")
+            if len(parts) >= 4:
+                info["tmux_sessions"].append({
+                    "name": parts[1],
+                    "windows": int(parts[2]) if parts[2].isdigit() else 1,
+                    "attached": parts[3] != "0",
+                })
+    # Sort Herdr sessions: running first, then default, then alphabetical.
+    info["herdr_sessions"] = sorted(
+        sess_by_name.values(),
+        key=lambda s: (0 if s["running"] else 1, 0 if s["default"] else 1, s["name"]),
+    )
+    return info
+
+
+def probe_box(box, host_rec=None):
+    if box == LOCAL:
+        try:
+            proc = subprocess.run(
+                ["bash", "-c", REMOTE_PROBE],
+                capture_output=True, text=True, timeout=6, check=False,
+            )
+            return parse_probe(LOCAL, proc.stdout)
+        except (OSError, subprocess.SubprocessError):
+            return {"box": LOCAL, "reachable": True, "auth_failed": False, "herdr_version": "",
+                    "herdr_sessions": [], "agents": [], "tmux_sessions": []}
+
+    if host_rec and host_rec.get("user") == "?":
+        return {"box": box, "reachable": False, "auth_failed": False, "no_user": True,
+                "herdr_version": "", "herdr_sessions": [], "agents": [], "tmux_sessions": []}
+
+    try:
+        proc = subprocess.run(
+            SSH + [box, REMOTE_PROBE],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=9, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {"box": box, "reachable": False, "auth_failed": False, "herdr_version": "",
+                "herdr_sessions": [], "agents": [], "tmux_sessions": []}
+    if proc.returncode == 255:
+        auth_fail = "permission denied" in proc.stderr.lower() or "publickey" in proc.stderr.lower()
+        return {"box": box, "reachable": False, "auth_failed": auth_fail, "herdr_version": "",
+                "herdr_sessions": [], "agents": [], "tmux_sessions": []}
+    return parse_probe(box, proc.stdout)
+
+
+def summarize_agents(agents):
+    if not agents:
+        return ""
+    counts = {}
+    for a in agents:
+        st = a.get("state", "unknown")
+        counts[st] = counts.get(st, 0) + 1
+    parts = []
+    for key, label in (("waiting", "wait"), ("error", "err"), ("done", "done"), ("running", "work"), ("idle", "idle")):
+        if counts.get(key):
+            parts.append(f"{counts[key]} {label}")
+    return f"{len(agents)} agent{'s' if len(agents) != 1 else ''}: " + ", ".join(parts)
+
+
+def cmd_preview(box):
+    hosts = {h["name"]: h for h in read_hosts()}
+    h = hosts.get(box)
+    if box != LOCAL and h is None:
+        print(f"Unknown box: {box}")
+        return 0
+    wins = open_box_windows().get(box, [])
+    if h:
+        print(f"\033[1m{box}\033[0m  ({h['user']}@{h['addr']} · mode: {h['mode']})")
+    else:
+        print(f"\033[1m{box}\033[0m  (local tablet)")
+    if wins:
+        print(f"  \033[32m● open windows:\033[0m {', '.join(wins)}")
+    if h and h["user"] == "?":
+        print("\n  No SSH user configured yet.")
+        print(f"  Set one with: boxes add {box} <user> {h['addr']}")
+        return 0
+
+    info = probe_box(box, h)
+    if not info["reachable"]:
+        if info.get("auth_failed"):
+            print(f"\n  \033[31mSSH key rejected (publickey)\033[0m — run: boxes key {box}")
+        else:
+            print("\n  \033[33mOffline / unreachable over SSH\033[0m")
+        return 0
+
+    if info["herdr_version"]:
+        print(f"\n\033[1mHerdr\033[0m ({info['herdr_version']}):")
+        if not info["herdr_sessions"]:
+            print("  (no sessions yet)")
+        for s in info["herdr_sessions"]:
+            st_col = "\033[32mrunning\033[0m" if s["running"] else "\033[90mstopped\033[0m"
+            summary = summarize_agents(s["agents"])
+            extra = f"  [{summary}]" if summary else ""
+            print(f"  • {s['name']:<16} {st_col}{extra}")
+            for a in s["agents"]:
+                badge = STATE_BADGE.get(a["state"], "  ?   ")
+                proj = os.path.basename(a["cwd"].rstrip("/")) or "?"
+                label = a["name"] or a["title"][:32]
+                print(f"      {badge}  {a['agent']:<7} {a['pane_id']:<6} {proj:<16} {label}")
+    else:
+        print("\n  Herdr: not installed on this box")
+
+    if info["tmux_sessions"]:
+        print("\n\033[1mtmux\033[0m:")
+        for t in info["tmux_sessions"]:
+            att = " · attached" if t["attached"] else ""
+            print(f"  • {t['name']:<16} ({t['windows']} win{att})")
+    return 0
+
+
+def collect_fleet(target_box=None, include_local=True):
+    hosts = read_hosts()
+    if target_box:
+        if target_box == LOCAL:
+            return [probe_box(LOCAL)]
+        h = next((x for x in hosts if x["name"] == target_box), None)
+        return [probe_box(target_box, h)]
+    ready = [h for h in hosts if h["user"] != "?"]
+    items = [(h["name"], h) for h in ready]
+    if include_local:
+        items.append((LOCAL, None))
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        return list(ex.map(lambda pair: probe_box(pair[0], pair[1]), items))
+
+
+def cmd_sessions(args):
+    target = args[0] if args and not args[0].startswith("-") else None
+    as_json = "--json" in args
+    as_rows = "--rows" in args
+    fleet = collect_fleet(target_box=target, include_local=True)
+    wins = open_box_windows()
+    out = []
+    for info in fleet:
+        b = info["box"]
+        if not info["reachable"]:
+            continue
+        for s in info["herdr_sessions"]:
+            is_open = f"box: {b} · {s['name']}" in wins.get(b, [])
+            out.append({
+                "box": b,
+                "session": s["name"],
+                "mux": "herdr",
+                "running": s["running"],
+                "open": is_open,
+                "agents": len(s["agents"]),
+                "summary": summarize_agents(s["agents"]),
+            })
+        for t in info["tmux_sessions"]:
+            is_open = f"box: {b} · {t['name']}" in wins.get(b, [])
+            out.append({
+                "box": b,
+                "session": t["name"],
+                "mux": "tmux",
+                "running": True,
+                "open": is_open,
+                "agents": 0,
+                "summary": f"{t['windows']} win" + (" · attached" if t["attached"] else ""),
+            })
+    if as_json:
+        print(json.dumps(out, indent=2))
+        return 0
+    for r in out:
+        dot = "\033[32m●\033[0m" if r["open"] else " "
+        st = "running" if r["running"] else "stopped"
+        line = f"{dot} {r['box']:<14} {r['session']:<16} {r['mux']:<6} {st:<8} {r['summary']}"
+        if as_rows:
+            print(f"{r['box']}\t{r['session']}\t{r['mux']}\t{line}")
+        else:
+            print(line)
+    return 0
+
+
+def cmd_status(args):
+    as_json = "--json" in args
+    hosts = read_hosts()
+    host_map = {h["name"]: h for h in hosts}
+    fleet = collect_fleet(include_local=True)
+    wins = open_box_windows()
+    rows = []
+    for info in fleet:
+        b = info["box"]
+        h = host_map.get(b)
+        mode = h["mode"] if h else "local"
+        running_h = sum(1 for s in info["herdr_sessions"] if s["running"])
+        total_h = len(info["herdr_sessions"])
+        rows.append({
+            "box": b,
+            "mode": mode,
+            "reachable": info["reachable"],
+            "auth_failed": info.get("auth_failed", False),
+            "herdr": info["herdr_version"] or ("-" if info["reachable"] else "?"),
+            "herdr_running": running_h,
+            "herdr_total": total_h,
+            "tmux": len(info["tmux_sessions"]),
+            "agents": summarize_agents(info["agents"]) or "-",
+            "open_windows": len(wins.get(b, [])),
+        })
+    if as_json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    print(f"{'BOX':<16} {'MODE':<12} {'SSH':<8} {'HERDR':<11} {'SESSIONS':<12} {'OPEN':<5} AGENTS")
+    for r in rows:
+        ssh_st = "ok" if r["reachable"] else ("auth!" if r["auth_failed"] else "down")
+        sess_st = f"{r['herdr_running']}/{r['herdr_total']}h" if r["herdr_total"] else (f"{r['tmux']}t" if r["tmux"] else "-")
+        ver = r["herdr"].replace("herdr ", "")[:10]
+        print(f"{r['box']:<16} {r['mode']:<12} {ssh_st:<8} {ver:<11} {sess_st:<12} {r['open_windows']:<5} {r['agents']}")
+    return 0
+
+
+def main(argv):
+    if not argv:
+        print(__doc__.strip())
+        return 2
+    cmd = argv[0]
+    if cmd == "focus" and len(argv) >= 2:
+        ok = focus_box_window(argv[1], argv[2] if len(argv) >= 3 else "")
+        return 0 if ok else 1
+    if cmd == "open-boxes":
+        for box in sorted(open_box_windows()):
+            print(box)
+        return 0
+    if cmd == "preview" and len(argv) >= 2:
+        return cmd_preview(argv[1])
+    if cmd == "sessions":
+        return cmd_sessions(argv[1:])
+    if cmd == "status":
+        return cmd_status(argv[1:])
+    print(f"boxes-fleet: unknown command: {cmd}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

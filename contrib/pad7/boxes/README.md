@@ -1,8 +1,31 @@
 # boxes
 
-Multi-session SSH from the tablet to Linux/macOS boxes over Tailscale. `boxes` (Super+Shift+R)
-opens a picker; each box gets its own terminal titled `box: <name>`, attached to a persistent
-remote tmux session of the box (its own sessions, picker when several), reconnecting by itself. `boxes help` lists the commands.
+Herdr-first multi-session SSH workflow from the tablet to Linux/macOS boxes over Tailscale.
+`boxes` (`Super+Shift+R`) opens an `fzf` picker with a live preview of each box's Herdr sessions,
+running AI agents, and tmux sessions. Selecting a box focuses its existing Hyprland window (or
+opens a new tiled terminal titled `box: <name> · <session>`) with automatic reconnect after tablet
+sleep or Wi-Fi drops.
+
+## Herdr workflow
+
+- **Per-box backend mode** (`boxes mode <name> auto|herdr-ssh|herdr-remote|tmux|shell`):
+  - `auto` (default): resumes remote Herdr sessions with live agent counts when Herdr is installed
+    on the box, falls back cleanly to `tmux` on boxes without Herdr, or a plain login shell.
+  - `herdr-remote`: attaches natively via `herdr --remote <box> --session <name>` from the tablet
+    with local keybindings (`BOXES_HERDR_KEYBINDINGS=local|server`) and auto-reconnect.
+  - `herdr-ssh`: plain SSH PTY into the box with the box-side Herdr session menu (no version
+    coupling between local and remote Herdr); resumes the same session automatically on reconnect.
+  - `tmux` / `shell`: explicit tmux or plain login shell.
+- **Fleet commands:**
+  - `boxes s` / `boxes sessions [box]` — jump straight into any `box:session` across all boxes and
+    local `tablet` in one `fzf` picker.
+  - `boxes status [--json]` — parallel fleet overview (SSH reachability, mode, Herdr version,
+    running sessions, waiting/working/done/idle agent counts, open windows).
+  - `boxes local [session]` — focus or open a local tablet Herdr session (`box: tablet · <session>`).
+  - Picker hotkeys: `Enter` focus/open, `Tab` multi-select, `Ctrl-N` new window, `Ctrl-H` native
+    `herdr --remote`, `Ctrl-R` remote SSH Herdr, `Ctrl-T` tmux, `Ctrl-S` shell, `Ctrl-E` all
+    `box:session`, `Ctrl-A` `agents` dashboard.
+- `boxes help` lists all commands.
 
 ## Alerts: "a prompt finished in another window"
 
@@ -76,5 +99,5 @@ are lost while the window is closed. `boxes hooks mode <box> osc` switches back.
 
 ### Files
 
-`boxes`, `boxes-attach`, `ssh-config-base`, `boxes.desktop` (tablet) · `boxes-hook` (box and
+`boxes`, `boxes-attach`, `boxes-fleet`, `ssh-config-base`, `boxes.desktop` (tablet) · `boxes-hook` (box and
 tablet) · `boxes-toast`, `boxes-foot-setup`, `boxes-notifyd` (tablet).
