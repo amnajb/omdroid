@@ -82,7 +82,14 @@ fi
 if command -v tmux >/dev/null 2>&1; then
   tmux ls -F 'TMUX	#{session_name}	#{session_windows}	#{session_attached}' 2>/dev/null || true
 fi
+if command -v ss >/dev/null 2>&1; then
+  ss -Hltnp 2>/dev/null | awk '{a=$4; $1=$2=$3=$4=$5=""; printf "PORT\t%s\t%s\n", a, $0}' | head -n 24
+elif command -v lsof >/dev/null 2>&1; then
+  lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR>1{printf "PORT\t%s\t%s\n", $9, $1}' | head -n 24
+fi
 '''
+
+SKIP_PORTS = {"22", "25", "53", "111", "631", "5355", "41641"}
 
 
 def read_hosts():
@@ -162,8 +169,10 @@ def parse_probe(name, text):
         "herdr_sessions": [],
         "agents": [],
         "tmux_sessions": [],
+        "ports": [],
     }
     sess_by_name = {}
+    ports_by_num = {}
     for line in text.splitlines():
         if line.startswith("HVER\t"):
             info["herdr_version"] = line.split("\t", 1)[1].strip()
@@ -224,11 +233,28 @@ def parse_probe(name, text):
                     "windows": int(parts[2]) if parts[2].isdigit() else 1,
                     "attached": parts[3] != "0",
                 })
+        elif line.startswith("PORT\t"):
+            parts = line.split("\t", 2)
+            if len(parts) >= 3:
+                addr = parts[1].strip()
+                if ":" in addr:
+                    host, port = addr.rsplit(":", 1)
+                    if port.isdigit() and port not in SKIP_PORTS:
+                        proc = parts[2].strip()
+                        if '(("' in proc:
+                            proc = proc.split('(("', 1)[1].split('"', 1)[0]
+                        elif proc:
+                            proc = proc.split()[0]
+                        scope = "local" if host.startswith(("127.", "[::1]", "localhost", "[::ffff:127.")) else "open"
+                        pnum = int(port)
+                        if pnum not in ports_by_num or scope == "open":
+                            ports_by_num[pnum] = {"port": pnum, "scope": scope, "proc": proc or "?"}
     # Sort Herdr sessions: running first, then default, then alphabetical.
     info["herdr_sessions"] = sorted(
         sess_by_name.values(),
         key=lambda s: (0 if s["running"] else 1, 0 if s["default"] else 1, s["name"]),
     )
+    info["ports"] = [ports_by_num[k] for k in sorted(ports_by_num)]
     return info
 
 
@@ -325,6 +351,9 @@ def cmd_preview(box):
         for t in info["tmux_sessions"]:
             att = " · attached" if t["attached"] else ""
             print(f"  • {t['name']:<16} ({t['windows']} win{att})")
+    if info.get("ports"):
+        rendered = ", ".join(f":{p['port']} ({p['proc']})" for p in info["ports"][:8])
+        print(f"\n\033[1mDev ports\033[0m (Ctrl-P to peek): {rendered}")
     return 0
 
 
@@ -347,6 +376,7 @@ def cmd_sessions(args):
     target = args[0] if args and not args[0].startswith("-") else None
     as_json = "--json" in args
     as_rows = "--rows" in args
+    show_all = "--all" in args
     fleet = collect_fleet(target_box=target, include_local=True)
     wins = open_box_windows()
     out = []
@@ -355,6 +385,9 @@ def cmd_sessions(args):
         if not info["reachable"]:
             continue
         for s in info["herdr_sessions"]:
+            # Hide local tablet's undeletable stopped default session unless --all.
+            if not show_all and b == LOCAL and s.get("default") and not s.get("running") and not s.get("agents"):
+                continue
             is_open = f"box: {b} · {s['name']}" in wins.get(b, [])
             out.append({
                 "box": b,
@@ -401,8 +434,12 @@ def cmd_status(args):
         b = info["box"]
         h = host_map.get(b)
         mode = h["mode"] if h else "local"
-        running_h = sum(1 for s in info["herdr_sessions"] if s["running"])
-        total_h = len(info["herdr_sessions"])
+        visible_sessions = [
+            s for s in info["herdr_sessions"]
+            if not (b == LOCAL and s.get("default") and not s.get("running") and not s.get("agents"))
+        ]
+        running_h = sum(1 for s in visible_sessions if s["running"])
+        total_h = len(visible_sessions)
         rows.append({
             "box": b,
             "mode": mode,

@@ -193,6 +193,8 @@ class BoxesHerdrTest(unittest.TestCase):
             'HSESS_JSON\t{"sessions":[{"name":"default","running":false,"default":true},{"name":"omdroid","running":true,"default":false}]}',
             'HAGENTS\tomdroid\t{"result":{"agents":[{"agent":"claude","name":"omdroid","pane_id":"w1:p1","agent_status":"waiting","cwd":"/home/u/omdroid","terminal_title_stripped":"Check PR"},{"agent":"agy","name":"agy","pane_id":"w2:p1","agent_status":"working","cwd":"/home/u/omdroid","terminal_title_stripped":"coding"}]}}',
             "TMUX\tlegacy\t3\t1",
+            'PORT\t127.0.0.1:5173\tusers:(("vite",pid=99,fd=12))',
+            'PORT\t0.0.0.0:22\tusers:(("sshd",pid=1,fd=3))',
         ])
         info = mod.parse_probe("devbox", sample)
         self.assertEqual(info["herdr_version"], "herdr 0.9.5")
@@ -201,7 +203,50 @@ class BoxesHerdrTest(unittest.TestCase):
         self.assertEqual(len(info["herdr_sessions"][0]["agents"]), 2)
         self.assertEqual(info["herdr_sessions"][0]["agents"][0]["state"], "waiting")
         self.assertEqual(info["tmux_sessions"][0]["name"], "legacy")
+        self.assertEqual([p["port"] for p in info["ports"]], [5173])
+        self.assertEqual(info["ports"][0]["proc"], "vite")
         self.assertIn("1 wait, 1 work", mod.summarize_agents(info["agents"]))
+
+    def test_agents_peek_hides_agent_not_idle_json_and_preserves_long_names_and_pane(self):
+        herdr_stub = self.stubs / "herdr"
+        herdr_stub.write_text(
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            '  *"--source recent"*) echo \'{"error":{"code":"agent_not_idle"}}\'; exit 1 ;;\n'
+            '  *"--source visible"*) echo "LIVE VISIBLE OUTPUT"; exit 0 ;;\n'
+            'esac\n'
+            "exit 1\n"
+        )
+        herdr_stub.chmod(0o755)
+
+        r = subprocess.run(
+            [sys.executable, str(AGENTS_BIN), "peek", "tablet", "herdr:omdroid:w1:p1"],
+            env=self.env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("LIVE VISIBLE OUTPUT", r.stdout)
+        self.assertNotIn("agent_not_idle", r.stdout)
+
+        # Verify long box + session names never clip the pane ID (w12:p3).
+        loader = importlib.machinery.SourceFileLoader("agents_mod", str(AGENTS_BIN))
+        spec = importlib.util.spec_from_loader("agents_mod", loader)
+        amod = importlib.util.module_from_spec(spec)
+        loader.exec_module(amod)
+        rec = {
+            "box": "mac-mini-studio",
+            "mux": "herdr",
+            "session": "very-long-session-name",
+            "pane": "w12:p3",
+            "agent": "claude",
+            "state": "waiting",
+            "cwd": "/home/u/proj",
+            "ts": 0,
+            "summary": "Review",
+        }
+        rendered = amod.line(rec, color=False, box_w=16)
+        self.assertIn("mac-mini-studio", rendered)
+        self.assertIn("w12:p3", rendered)
+        self.assertEqual(amod.format_status([rec], compact=True), "1?")
 
     def test_agents_local_herdr_discovery_and_confirm_gated_prompt(self):
         # Stub local `herdr` returning one running session with an agent.

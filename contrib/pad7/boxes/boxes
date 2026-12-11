@@ -9,6 +9,7 @@
 #   boxes s | sessions [box]    fleet-wide picker (or list) of every box:session across all boxes + tablet
 #   boxes local [session]       focus or open local tablet Herdr in a titled terminal
 #   boxes status [--json]       parallel fleet dashboard (SSH, mode, Herdr sessions, live agents, windows)
+#   boxes cp <src> <dst>        fast rsync/scp copy between tablet and any box (e.g. box:~/file .)
 #   boxes -a | all              open every box with a user set
 #   boxes ls                    list boxes, mode, users, and whether port 22 answers
 #   boxes mode <name> <mode>    set per-box backend: auto | herdr-ssh | herdr-remote | tmux | shell
@@ -123,8 +124,8 @@ pick(){
     --ansi --multi --reverse --height=100%
     --delimiter=$'\t' --with-nth=2..
     --prompt='box> '
-    --expect=ctrl-n,ctrl-h,ctrl-r,ctrl-t,ctrl-s,ctrl-e,ctrl-a
-    --header='Enter: focus/open  Tab: multi  ^N: new  ^H: herdr-remote  ^R: herdr-ssh  ^T: tmux  ^S: shell  ^E: sessions  ^A: agents'
+    --expect=ctrl-n,ctrl-h,ctrl-r,ctrl-t,ctrl-s,ctrl-p,ctrl-e,ctrl-a
+    --header='Enter: focus/open  Tab: multi  ^N: new  ^H: herdr-remote  ^R: herdr-ssh  ^T: tmux  ^S: shell  ^P: peek  ^E: sessions  ^A: agents'
   )
   if [[ -x $FLEET ]]; then
     local qf; qf=$(printf '%q' "$FLEET")
@@ -139,6 +140,13 @@ pick(){
       if command -v agents >/dev/null 2>&1; then exec agents; fi
       [[ -x $BIN/agents ]] && exec "$BIN/agents"
       die "agents not installed" ;;
+    ctrl-p)
+      local target_box
+      target_box=$(printf '%s\n' "$out" | sed -n '2p' | cut -f1)
+      [[ -n $target_box ]] || return 0
+      if command -v peek >/dev/null 2>&1; then exec peek "$target_box"; fi
+      [[ -x $BIN/peek ]] && exec "$BIN/peek" "$target_box"
+      die "peek not installed" ;;
   esac
   local mode_override="" force_new=0
   case $key in
@@ -238,6 +246,14 @@ case ${1:-} in
   local) shift; open_local "${1:-}" 0 ;;
   status) shift; [[ -x $FLEET ]] || die "boxes-fleet missing"; "$FLEET" status "$@" ;;
   preview) shift; [[ -x $FLEET ]] || die "boxes-fleet missing"; "$FLEET" preview "${1:?usage: boxes preview <name>}" ;;
+  cp)
+    shift
+    [[ $# -ge 2 ]] || die "usage: boxes cp <src>... <dst>  (e.g. boxes cp mybox:~/app.log .)"
+    if command -v rsync >/dev/null 2>&1; then
+      exec rsync -avz --progress -e "ssh -o ControlMaster=no" "$@"
+    else
+      exec scp -r -o ControlMaster=no "$@"
+    fi ;;
   -a|all)
     mapfile -t sel < <(ready); for b in "${sel[@]}"; do open_box "$b"; done ;;
   ls|list)

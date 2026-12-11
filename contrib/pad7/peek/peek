@@ -4,7 +4,7 @@
 #   peek                 pick a box (skipped when the focused window is a "box: <name>"
 #                        terminal), then pick one of the TCP ports listening there
 #   peek <box>           pick a port on that box
-#   peek <box> <port>    open it directly
+#   peek <box> <port>    open it directly (--android hands the URL to Android Chrome)
 #   peek ls              forwards that are up
 #   peek stop [port|all] close a forward (default: pick)
 #
@@ -43,8 +43,15 @@ free_port(){ # first free local port starting at $1
   echo "$p"
 }
 
+ANDROID_OPEN=0
+if [[ ${1:-} == --android ]]; then ANDROID_OPEN=1; shift; fi
+
 open_url(){
   echo "peek: opening $1"
+  if (( ANDROID_OPEN )) && command -v omdroid-open-android >/dev/null 2>&1; then
+    omdroid-open-android "$1"
+    return
+  fi
   if command -v omarchy-launch-webapp >/dev/null; then setsid -f omarchy-launch-webapp "$1" >/dev/null 2>&1
   elif command -v xdg-open >/dev/null; then setsid -f xdg-open "$1" >/dev/null 2>&1
   fi

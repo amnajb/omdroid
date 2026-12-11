@@ -144,6 +144,7 @@ attach_tmux() {
         awk '{print ($1=="+") ? "+" : $1}')
       if [[ $pick == "+" ]]; then
         read -r -p "new tmux session name: " want || exit 0
+        [[ $want =~ $valid_sess ]] || { echo "invalid tmux session name: $want (use letters, digits, . _ -)" >&2; exit 1; }
       else
         want=${pick:-main}
       fi

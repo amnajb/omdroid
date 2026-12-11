@@ -7,6 +7,8 @@
                     Ctrl-R: reload   Ctrl-A: open all waiting/done sessions
                     Ctrl-P: confirm-gated prompt to a herdr agent (never fires without confirmation)
   agents ls         the same list as plain text (also when there is no terminal/fzf)
+  agents status [--bar]  one-line fleet agent count summary (for bars/scripts)
+  agents watch [sec]     auto-refreshing live fleet monitor (default 10s)
   agents json       raw JSON records (one per line)
   agents peek <box> <pane_id>           print a pane's recent output (read-only)
   agents go <box> <pane_id> [session]   jump to agent pane + focus/open window
@@ -170,19 +172,36 @@ def age(ts):
     return "%ds" % s if s < 60 else "%dm" % (s // 60) if s < 3600 else "%dh" % (s // 3600) if s < 86400 else "%dd" % (s // 86400)
 
 
-def line(r, color=True):
+def fmt_where(r, width=22):
+    if r.get("mux") == "herdr":
+        sess = str(r.get("session") or "")
+        pane = str(r.get("pane") or "")
+        if not pane:
+            return sess[:width]
+        # Never truncate the pane ID (e.g. w1:p1); trim only the session prefix if needed.
+        avail = width - len(pane) - 1
+        if avail < 1:
+            return pane
+        if len(sess) > avail:
+            sess = sess[: max(1, avail - 1)] + "…"
+        return f"{sess} {pane}"
+    if r.get("pane_id"):
+        loc = "%s:%s.%s" % (r.get("session", ""), r.get("window", ""), r.get("pane", ""))
+        return loc[:width]
+    return "-"
+
+
+def line(r, color=True, box_w=16):
     if r.get("unreachable"):
         reason = "auth rejected (boxes key %s)" % r["box"] if r.get("auth_failed") else "no answer over ssh"
-        return "  offline   %-10s (%s)" % (r["box"], reason)
+        return "  offline   %-*s (%s)" % (box_w, r["box"], reason)
     st = r.get("state", "unknown")
     mark = MARK.get(st, MARK["unknown"]) if color else "%-9s" % st
-    if r.get("mux") == "herdr":
-        where = "%s %s" % (r.get("session", ""), r.get("pane", ""))
-    else:
-        where = "%s:%s.%s" % (r.get("session", ""), r.get("window", ""), r.get("pane", "")) if r.get("pane_id") else "-"
+    where = fmt_where(r, width=22)
     proj = os.path.basename(str(r.get("cwd") or "").rstrip("/")) or "?"
-    return "%s  %-10s %-7s %-18s %-18s %4s  %s" % (
-        mark, r["box"][:10], str(r.get("agent"))[:7], proj[:18], where[:18],
+    box_disp = r["box"] if len(r["box"]) <= box_w else (r["box"][: box_w - 1] + "…")
+    return "%s  %-*s %-7s %-18s %-22s %4s  %s" % (
+        mark, box_w, box_disp, str(r.get("agent"))[:7], proj[:18], where,
         age(r.get("ts")), " ".join(str(r.get("summary") or "").split())[:70],
     )
 
@@ -211,7 +230,9 @@ def peek(box, pane):
         sess, target = hp
         recent = herdr_shell_cmd(sess, "read", target, ("--source", "recent", "--lines", "45"))
         visible = herdr_shell_cmd(sess, "read", target, ("--source", "visible"))
-        cmd = f"({recent} 2>/dev/null || {visible} 2>/dev/null) | tail -n 45"
+        # `herdr agent read --source recent` writes a JSON error to stdout when the agent is
+        # working (agent_not_idle), so only print recent output when exit status is 0.
+        cmd = f'out=$({recent} 2>/dev/null) && printf "%s\\n" "$out" | tail -n 45 || {visible} 2>/dev/null | tail -n 45'
     else:
         cmd = "tmux capture-pane -p -e -t %s 2>/dev/null | tail -n 45" % shlex.quote(pane)
     if box == LOCAL:
@@ -322,6 +343,42 @@ def prompt_agent(box, pane, text=None, assume_yes=False):
     return rc
 
 
+def format_status(recs, compact=False):
+    live = [r for r in recs if not r.get("unreachable")]
+    counts = {}
+    for r in live:
+        st = r.get("state", "unknown")
+        counts[st] = counts.get(st, 0) + 1
+    if compact:
+        bits = []
+        for k, sym in (("waiting", "?"), ("error", "!"), ("done", "+"), ("running", ">"), ("idle", ".")):
+            if counts.get(k):
+                bits.append(f"{counts[k]}{sym}")
+        return " ".join(bits) if bits else "0"
+    parts = []
+    for k in ("waiting", "error", "done", "running", "idle"):
+        if counts.get(k):
+            parts.append(f"{counts[k]} {k}")
+    return f"{len(live)} agents (" + ", ".join(parts) + ")" if parts else "0 agents"
+
+
+def cmd_watch(interval=10.0):
+    try:
+        while True:
+            recs = collect()
+            sys.stdout.write("\033[2J\033[H")
+            print(f"\033[1magents watch\033[0m  {time.strftime('%H:%M:%S')}  —  {format_status(recs)}  (every {interval:.0f}s, Ctrl-C to quit)\n")
+            box_w = min(22, max([12] + [len(r["box"]) for r in recs]))
+            for r in recs:
+                print(line(r, color=True, box_w=box_w))
+            if not recs:
+                print("No agent sessions found.")
+            sys.stdout.flush()
+            time.sleep(max(2.0, interval))
+    except KeyboardInterrupt:
+        return 0
+
+
 def main(argv):
     me = os.path.realpath(sys.argv[0])
     cmd = argv[0] if argv else ""
@@ -337,18 +394,27 @@ def main(argv):
         rest = [a for a in argv[3:] if a != "--yes"]
         msg = " ".join(rest) if rest else None
         return prompt_agent(argv[1], argv[2], text=msg, assume_yes=yes)
+    if cmd == "status":
+        print(format_status(collect(), compact=("--bar" in argv[1:])))
+        return 0
+    if cmd == "watch":
+        sec = float(argv[1]) if len(argv) >= 2 and argv[1].replace(".", "", 1).isdigit() else 10.0
+        return cmd_watch(sec)
     if cmd == "json":
         for r in collect():
             print(json.dumps(r))
         return 0
     if cmd == "rows":   # for fzf reload: box \t pane \t session \t display
-        for r in collect():
-            print("%s\t%s\t%s\t%s" % (r["box"], r.get("pane_id") or "-", r.get("session") or "", line(r)))
+        recs = collect()
+        box_w = min(22, max([12] + [len(r["box"]) for r in recs]))
+        for r in recs:
+            print("%s\t%s\t%s\t%s" % (r["box"], r.get("pane_id") or "-", r.get("session") or "", line(r, box_w=box_w)))
         return 0
     if cmd == "ls" or not (sys.stdout.isatty() and shutil.which("fzf")):
         recs = collect()
+        box_w = min(22, max([12] + [len(r["box"]) for r in recs]))
         for r in recs:
-            print(line(r, color=sys.stdout.isatty()))
+            print(line(r, color=sys.stdout.isatty(), box_w=box_w))
         if not recs:
             print("No agent sessions found. Start herdr or run: boxes hooks install <box>")
         return 0
