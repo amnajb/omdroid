@@ -25,15 +25,15 @@ set -uo pipefail
 out="" geom="" fps=30 rate=48000 audio="" file=""
 while (($#)); do
   case $1 in
-    -o|--output) out=$2; shift ;;
-    -g|--geometry) geom=$2; shift ;;
-    -r|--framerate) fps=$2; shift ;;
-    -R|--sample-rate) rate=$2; shift ;;
-    -f|--file) file=$2; shift ;;
+    -o|--output) out=${2:?wf-recorder: $1 needs a value}; shift ;;
+    -g|--geometry) geom=${2:?wf-recorder: $1 needs a value}; shift ;;
+    -r|--framerate) fps=${2:?wf-recorder: $1 needs a value}; shift ;;
+    -R|--sample-rate) rate=${2:?wf-recorder: $1 needs a value}; shift ;;
+    -f|--file) file=${2:?wf-recorder: $1 needs a value}; shift ;;
     --audio=*) audio=${1#--audio=} ;;
     -a|--audio) audio=default ;;
     --file=*) file=${1#--file=} ;;
-    -c|--codec|-x|--pixel-format|-p|--codec-param|-C|--audio-codec|-d|--device) shift ;;
+    -c|--codec|-x|--pixel-format|-p|--codec-param|-C|--audio-codec|-d|--device) (($# > 1)) && shift ;;
     -D|--no-damage|-y|--overwrite) ;;
     -L|--list-output)
       export HYPRLAND_INSTANCE_SIGNATURE=${HYPRLAND_INSTANCE_SIGNATURE:-$(ls -t "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr" 2>/dev/null | head -1)}
@@ -65,8 +65,26 @@ if [[ -n $geom ]]; then
   # "X,Y WxH" in logical coordinates -> pixels on the X screen (Hyprland scale).
   [[ $geom =~ ^(-?[0-9]+),(-?[0-9]+)\ ([0-9]+)x([0-9]+)$ ]] || { echo "bad geometry: $geom" >&2; exit 1; }
   export HYPRLAND_INSTANCE_SIGNATURE=${HYPRLAND_INSTANCE_SIGNATURE:-$(ls -t "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr" 2>/dev/null | head -1)}
-  scale=$(hyprctl monitors -j 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin)[0].get("scale",1))' 2>/dev/null || echo 1)
-  read -r x y w h < <(python3 -c "s=float('$scale');v=[round(int(a)*s) for a in '${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]} ${BASH_REMATCH[4]}'.split()];v[2]-=v[2]%2;v[3]-=v[3]%2;print(*v)")
+  scale=$(hyprctl monitors -j 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin)[0].get("scale",1))' 2>/dev/null)
+  # Clamp to the X screen: slurp can return a box that runs past an edge or starts negative,
+  # and x11grab refuses any area outside the screen. Even sizes for yuv420p, at least 2.
+  read -r x y w h < <(python3 - "${scale:-1}" "${size:-0x0}" "${BASH_REMATCH[@]:1:4}" <<'E'
+import sys
+try:
+    s = float(sys.argv[1]) or 1.0
+except ValueError:
+    s = 1.0
+sw, sh = (int(v) for v in sys.argv[2].split("x"))
+x, y, w, h = (round(int(a) * s) for a in sys.argv[3:7])
+if x < 0: w += x; x = 0
+if y < 0: h += y; y = 0
+if sw and sh:
+    x, y = min(x, sw - 2), min(y, sh - 2)
+    w, h = min(w, sw - x), min(h, sh - y)
+w, h = max(2, w - w % 2), max(2, h - h % 2)
+print(x, y, w, h)
+E
+)
   input_opts+=(-video_size "${w}x${h}" -i "$display+$x,$y")
 else
   [[ -n $size ]] && input_opts+=(-video_size "$size")
@@ -74,8 +92,15 @@ else
 fi
 audio_opts=()
 if [[ -n $audio ]]; then
-  [[ $audio == default ]] && audio=$(pactl get-default-sink 2>/dev/null).monitor
-  audio_opts=(-f pulse -sample_rate "$rate" -thread_queue_size 1024 -i "$audio" -c:a aac -b:a 160k)
+  if [[ $audio == default ]]; then
+    sink=$(timeout 3 pactl get-default-sink 2>/dev/null)
+    audio=${sink:+$sink.monitor}
+  fi
+  if [[ -n $audio ]] && timeout 3 pactl info >/dev/null 2>&1; then
+    audio_opts=(-f pulse -sample_rate "$rate" -thread_queue_size 1024 -i "$audio" -c:a aac -b:a 160k)
+  else
+    echo "wf-recorder: sound server unavailable (stopped or silent mode); recording video only" >&2
+  fi
 fi
 ff=${XDG_DATA_HOME:-$HOME/.local/share}/omdroid/rec/wf-recorder
 if ! cmp -s /usr/bin/ffmpeg "$ff"; then

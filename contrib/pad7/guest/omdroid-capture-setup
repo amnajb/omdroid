@@ -10,7 +10,10 @@ here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 bin=$HOME/.local/bin
 export PATH=/etc/phoshdroid/bin:/usr/local/bin:$PATH
 
-install -Dm755 "$here/omdroid-wf-recorder" "$bin/omdroid-wf-recorder" 2>/dev/null || [[ -x $bin/omdroid-wf-recorder ]]
+# Running from the installed copy: nothing to copy (install would fail on the same file).
+if ! [[ "$here/omdroid-wf-recorder" -ef "$bin/omdroid-wf-recorder" ]]; then
+  install -Dm755 "$here/omdroid-wf-recorder" "$bin/omdroid-wf-recorder" || exit 1
+fi
 ln -sfn "$bin/omdroid-wf-recorder" /usr/local/bin/wf-recorder && echo "recording: wf-recorder -> omdroid-wf-recorder"
 if pacman -Q wf-recorder >/dev/null 2>&1; then
   echo "recording: note: the real wf-recorder package is installed but cannot run here (dmabuf v4); /usr/local/bin wins"
@@ -23,9 +26,14 @@ for l in ${langs//+/ }; do
   pacman -Q "tesseract-data-$l" >/dev/null 2>&1 || want+=("tesseract-data-$l")
 done
 if ((${#want[@]})); then
-  plan=$(pacman -S --print --print-format '%n' "${want[@]}" 2>&1)
-  extra=$(comm -23 <(sort <<<"$plan") <(printf '%s\n' "${want[@]}" | sort))
-  if [[ -n $extra ]]; then
+  if ! plan=$(pacman -S --print --print-format '%n' "${want[@]}" 2>&1); then
+    echo "ocr: skipped ${want[*]}: pacman cannot plan it (offline or stale database): ${plan%%$'\n'*}"
+    plan=""; want=()
+  fi
+  ((${#want[@]})) && extra=$(comm -23 <(sort <<<"$plan") <(printf '%s\n' "${want[@]}" | sort))
+  if ((!${#want[@]})); then
+    :
+  elif [[ -n $extra ]]; then
     echo "ocr: refusing, installing ${want[*]} would also pull: $extra"
   else
     sudo pacman -S --needed --noconfirm "${want[@]}" >/dev/null && echo "ocr: installed ${want[*]}"
