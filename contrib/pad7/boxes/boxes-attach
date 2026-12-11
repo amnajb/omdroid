@@ -1,42 +1,63 @@
 #!/bin/bash
-# boxes-attach <box> [session] — SSH into a box and attach one of ITS OWN tmux sessions
-# directly (never a tmux inside a tmux), reconnecting automatically when the link drops.
+# boxes-attach <box> [session] — plain SSH into a box, reconnecting automatically when the
+# link drops. No tmux is started. Once connected, the box asks which of ITS herdr sessions
+# to resume (https://herdr.dev):
 #
-#   no session given   the box's tmux sessions are listed: one → attach it, several → pick
-#                      with fzf (or "+ new"), none → create "main"
-#   session given      attach it, creating it if missing (boxes mybox:api)
-#   BOXES_TMUX=off     plain login shell, no tmux at all
+#   no session given   menu on the box: its herdr sessions, a new one, or a plain shell.
+#                      A box without herdr goes straight to a login shell.
+#   session given      resume that herdr session, creating it if missing (boxes mybox:api)
+#   BOXES_HERDR=off    plain login shell, no question asked
 #
-# Inside, switch sessions with tmux's own prefix+s; detach (prefix+d) or exit ends the loop.
+# After a dropped link the same choice is resumed without asking again. Detaching from herdr
+# or leaving the shell ends the window.
 b=${1:?usage: boxes-attach <box> [session]}
 s=${2:-${BOXES_SESSION:-}}
+[[ ${BOXES_HERDR:-on} == off ]] && s=-
 printf '\033]0;box: %s\007' "$b"
-P='PATH=$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH'
 
-pick_session() {
-  local list
-  list=$(TERM=xterm-256color ssh -o BatchMode=yes "$b" "$P; tmux ls -F '#{session_name}  (#{session_windows} win#{?session_attached, · attached,})' 2>/dev/null") || return 1
-  case $(printf '%s\n' "$list" | grep -c .) in
-    0) echo main ;;
-    1) printf '%s\n' "$list" | awk '{print $1}' ;;
-    *) { printf '%s\n' "$list"; echo "+ new session"; } |
-         fzf --reverse --height=100% --prompt="$b tmux> " --header='Enter: attach  Esc: first session' |
-         awk '{print ($1=="+") ? "+" : $1}' ;;
-  esac
-}
-
-remote_cmd() {
-  if [[ ${BOXES_TMUX:-on} == off ]]; then echo "exec \${SHELL:-bash} -l"; return; fi
-  # -A: attach if it exists, else create — so a reconnect always lands in the same session.
-  echo "$P; command -v tmux >/dev/null 2>&1 && exec tmux new -A -s '$1' || exec \${SHELL:-bash} -l"
-}
-
-if [[ -z $s && ${BOXES_TMUX:-on} != off ]]; then
-  s=$(pick_session) || s=main
-  if [[ $s == "+" ]]; then read -r -p "new session name: " s; fi
-  [[ -n $s ]] || s=main
+# Runs on the box, on the SSH connection's own terminal. bash 3.2 compatible (macOS).
+# $1 box name (window title)   $2 session, "-" for a shell, "" to ask   $3 choice file
+read -r -d '' REMOTE <<'REMOTE_EOF'
+PATH=$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH
+box=$1 want=$2 memo=$HOME/.cache/boxes/$3
+shell() { rm -f "$memo"; exec "${SHELL:-bash}" -l; }
+command -v herdr >/dev/null 2>&1 || shell
+[ -z "$want" ] && [ -r "$memo" ] && want=$(cat "$memo")
+if [ -z "$want" ]; then
+  names=() i=0
+  printf '\n  herdr sessions on %s\n\n' "$box"
+  while read -r name status _; do
+    [ -n "$name" ] || continue
+    names[$i]=$name; i=$((i + 1))
+    printf '   %2d) %-20s %s\n' "$i" "$name" "$status"
+  done <<LIST
+$(herdr session list 2>/dev/null | tail -n +2)
+LIST
+  printf '    n) new session\n    s) plain shell\n\n'
+  while [ -z "$want" ]; do
+    if [ "$i" -gt 0 ]; then prompt="resume which? [1] "; else prompt="no sessions yet: n or s? [n] "; fi
+    read -r -p "$prompt" pick || exit 0
+    [ -n "$pick" ] || { if [ "$i" -gt 0 ]; then pick=1; else pick=n; fi; }
+    case $pick in
+      s|S) want=- ;;
+      n|N) read -r -p "new session name: " want || exit 0 ;;
+      *[!0-9]*) for name in "${names[@]}"; do [ "$name" = "$pick" ] && want=$name; done ;;
+      *) [ "$pick" -ge 1 ] && [ "$pick" -le "$i" ] && want=${names[$((pick - 1))]} ;;
+    esac
+  done
 fi
-printf '\033]0;box: %s%s\007' "$b" "${s:+ · $s}"
+[ "$want" = - ] && shell
+mkdir -p "$HOME/.cache/boxes" && printf '%s\n' "$want" > "$memo"   # a reconnect resumes this
+printf '\033]0;box: %s \302\267 %s\007' "$box" "$want"
+if [ "$want" = default ]; then herdr; else herdr --session "$want"; fi
+rc=$?
+rm -f "$memo"
+exit $rc
+REMOTE_EOF
+
+# The script travels base64-encoded so the box's login shell (bash, zsh, fish) never parses it.
+token="$(hostname 2>/dev/null || echo tablet)-$$"
+remote="bash -c \"\$(echo $(printf '%s' "$REMOTE" | base64 -w0) | base64 -d)\" boxes $(printf '%q' "$b") $(printf '%q' "$s") $(printf '%q' "$token")"
 
 # TCP fallback for alerts (boxes hooks mode <box> tcp): forward the tablet's boxes-notifyd.
 fwd=()
@@ -50,7 +71,7 @@ fi
 tries=0
 while :; do
   start=$SECONDS
-  TERM=xterm-256color ssh -t "${fwd[@]}" "$b" "$(remote_cmd "$s")"   # foot's TERM is unknown on most servers
+  TERM=xterm-256color ${BOXES_SSH:-ssh -t} "${fwd[@]}" "$b" "$remote"   # foot's TERM is unknown on most servers
   rc=$?
   [[ $rc -eq 0 ]] && exit 0                       # detached or logged out on purpose
   (( SECONDS - start > 30 )) && tries=0           # it was up for a while: fresh backoff

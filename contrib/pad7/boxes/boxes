@@ -2,8 +2,9 @@
 # boxes — multi-session SSH workflow for Omdroid (tablet → Linux boxes over Tailscale).
 #
 #   boxes                 pick one or more boxes (fzf, Tab to multi-select); each opens in its
-#                         own tiled terminal, attached to a persistent remote tmux session
-#   boxes <name>...       open those boxes directly (name:session attaches that tmux session)
+#                         own tiled terminal over plain SSH; the box then asks which herdr
+#                         session to resume
+#   boxes <name>...       open those boxes directly (name:session resumes that herdr session)
 #   boxes -a              open every box with a user set
 #   boxes ls              list boxes, users, and whether port 22 answers
 #   boxes add <name> <user> [ip|host]   add/update a box (default address: tailnet IP)
@@ -18,9 +19,9 @@
 #   boxes hooks status|test|uninstall <name>|--local
 #   boxes hooks mode <name> osc|tcp   switch a box to the TCP fallback route (see README)
 #
-# Each window attaches one of the box's OWN tmux sessions (picker when there are several;
-# never a tmux inside a tmux) and reconnects by itself after sleep or Wi-Fi drops.
-# BOXES_TMUX=off gives a plain shell instead.
+# Each window is a plain SSH connection: no tmux is started. Once connected, the box lists its
+# herdr sessions to resume (or a new one, or a plain shell), and the window reconnects by itself
+# after sleep or Wi-Fi drops. BOXES_HERDR=off skips the question and gives a plain shell.
 # (No SSH multiplexing: ControlMaster sockets do not work under proot.)
 set -uo pipefail
 BIN=$(dirname "$(readlink -f "$0")")
@@ -49,7 +50,7 @@ field(){ awk -v n="$1" -v f="$2" '$1==n{print $f; exit}' "$HOSTS"; }
 
 ready(){ awk '!/^#/ && NF>=3 && $2!="?"{print $1}' "$HOSTS"; }
 
-open_box(){ # one tiled terminal per box; "box:session" attaches that tmux session
+open_box(){ # one tiled terminal per box; "box:session" resumes that herdr session
   local b=${1%%:*} sess=; [[ $1 == *:* ]] && sess=${1#*:}
   [[ -n $(field "$b" 1) ]] || { echo "boxes: unknown box '$b' (boxes add $b <user>)" >&2; return 1; }
   [[ $(field "$b" 2) != "?" ]] || { echo "boxes: set a user first: boxes add $b <user>" >&2; return 1; }
@@ -133,6 +134,6 @@ case ${1:-} in
     ssh-copy-id -o ControlMaster=no -i ~/.ssh/id_ed25519.pub "$2" ;;
   render) render ;;
   hooks) shift; hooks "$@" ;;
-  -h|--help|help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h|--help|help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) for b in "$@"; do open_box "$b"; done ;;
 esac
