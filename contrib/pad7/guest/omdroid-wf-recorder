@@ -1,0 +1,112 @@
+#!/bin/bash
+# omdroid-wf-recorder — stands in for wf-recorder so Omarchy's screen recording works in Omdroid.
+#
+# Why: Omarchy records with gpu-screen-recorder or, failing that, wf-recorder. Under Omdroid
+# neither can run: the nested Hyprland offers zwp_linux_dmabuf_v1 at version 3 and wf-recorder
+# 0.6 insists on 4 (it dies with "invalid version for global"), and gpu-screen-recorder needs
+# DRM/portal capture. The whole desktop is, however, drawn into the Termux:X11 screen (:0), so
+# ffmpeg's x11grab can record it.
+#
+# Install: link as /usr/local/bin/wf-recorder (ahead of /usr/bin in every session PATH), so
+# omarchy-capture-screenrecording finds it from key bindings and from the menu alike.
+# Understands the subset omarchy-capture-screenrecording uses:
+#   -o OUTPUT        record the whole screen (one desktop in Omdroid)
+#   -g "X,Y WxH"     record a region, in Hyprland logical coordinates
+#   -r FPS           frame-rate cap (capped further at OMDROID_REC_MAX_FPS, default 30)
+#   -R RATE          audio sample rate
+#   --audio[=DEV]    record a PulseAudio device (a sink's .monitor for desktop audio)
+#   -f FILE          output file;  -D, -y, -c, -x, -p: accepted and ignored
+#   -L / --version / -h
+# SIGINT or SIGTERM stops and finalises the file (ffmpeg is exec'd, so the PID is ffmpeg's).
+# omarchy-capture-screenrecording-process only signals a process whose /proc/PID/exe is named
+# wf-recorder or gpu-screen-recorder, so ffmpeg runs from a private copy named wf-recorder
+# (refreshed whenever /usr/bin/ffmpeg changes; a hard link would not do under proot).
+set -uo pipefail
+out="" geom="" fps=30 rate=48000 audio="" file=""
+while (($#)); do
+  case $1 in
+    -o|--output) out=${2:?wf-recorder: $1 needs a value}; shift ;;
+    -g|--geometry) geom=${2:?wf-recorder: $1 needs a value}; shift ;;
+    -r|--framerate) fps=${2:?wf-recorder: $1 needs a value}; shift ;;
+    -R|--sample-rate) rate=${2:?wf-recorder: $1 needs a value}; shift ;;
+    -f|--file) file=${2:?wf-recorder: $1 needs a value}; shift ;;
+    --audio=*) audio=${1#--audio=} ;;
+    -a|--audio) audio=default ;;
+    --file=*) file=${1#--file=} ;;
+    -c|--codec|-x|--pixel-format|-p|--codec-param|-C|--audio-codec|-d|--device) (($# > 1)) && shift ;;
+    -D|--no-damage|-y|--overwrite) ;;
+    -L|--list-output)
+      export HYPRLAND_INSTANCE_SIGNATURE=${HYPRLAND_INSTANCE_SIGNATURE:-$(ls -t "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr" 2>/dev/null | head -1)}
+      hyprctl monitors -j 2>/dev/null | python3 -c 'import json,sys
+for i,m in enumerate(json.load(sys.stdin),1): print(f"{i}. Name: {m[\"name\"]} Description: {m.get(\"description\",\"\")}")'
+      exit 0 ;;
+    --version) echo "wf-recorder 0.6.0 (omdroid x11grab stand-in)"; exit 0 ;;
+    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) ;;
+  esac
+  shift
+done
+[[ -n $file ]] || file="recording_$(date +%Y-%m-%d_%H-%M-%S).mp4"
+max=${OMDROID_REC_MAX_FPS:-30}
+fps=${fps%%.*}; ((fps > max)) && fps=$max; ((fps < 1)) && fps=30
+
+display=${OMDROID_REC_DISPLAY:-:0}
+size=$(DISPLAY=$display xdpyinfo 2>/dev/null | awk '/dimensions:/{print $2; exit}')
+[[ -n $size ]] || size=$(python3 - "$display" <<'E' 2>/dev/null
+import sys
+# Fall back to the Hyprland monitor size in pixels.
+import json, subprocess
+m = json.loads(subprocess.check_output(["hyprctl", "monitors", "-j"]))[0]
+print(f"{m['width']}x{m['height']}")
+E
+)
+input_opts=(-f x11grab -framerate "$fps" -draw_mouse 1)
+if [[ -n $geom ]]; then
+  # "X,Y WxH" in logical coordinates -> pixels on the X screen (Hyprland scale).
+  [[ $geom =~ ^(-?[0-9]+),(-?[0-9]+)\ ([0-9]+)x([0-9]+)$ ]] || { echo "bad geometry: $geom" >&2; exit 1; }
+  export HYPRLAND_INSTANCE_SIGNATURE=${HYPRLAND_INSTANCE_SIGNATURE:-$(ls -t "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr" 2>/dev/null | head -1)}
+  scale=$(hyprctl monitors -j 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin)[0].get("scale",1))' 2>/dev/null)
+  # Clamp to the X screen: slurp can return a box that runs past an edge or starts negative,
+  # and x11grab refuses any area outside the screen. Even sizes for yuv420p, at least 2.
+  read -r x y w h < <(python3 - "${scale:-1}" "${size:-0x0}" "${BASH_REMATCH[@]:1:4}" <<'E'
+import sys
+try:
+    s = float(sys.argv[1]) or 1.0
+except ValueError:
+    s = 1.0
+sw, sh = (int(v) for v in sys.argv[2].split("x"))
+x, y, w, h = (round(int(a) * s) for a in sys.argv[3:7])
+if x < 0: w += x; x = 0
+if y < 0: h += y; y = 0
+if sw and sh:
+    x, y = min(x, sw - 2), min(y, sh - 2)
+    w, h = min(w, sw - x), min(h, sh - y)
+w, h = max(2, w - w % 2), max(2, h - h % 2)
+print(x, y, w, h)
+E
+)
+  input_opts+=(-video_size "${w}x${h}" -i "$display+$x,$y")
+else
+  [[ -n $size ]] && input_opts+=(-video_size "$size")
+  input_opts+=(-i "$display")
+fi
+audio_opts=()
+if [[ -n $audio ]]; then
+  if [[ $audio == default ]]; then
+    sink=$(timeout 3 pactl get-default-sink 2>/dev/null)
+    audio=${sink:+$sink.monitor}
+  fi
+  if [[ -n $audio ]] && timeout 3 pactl info >/dev/null 2>&1; then
+    audio_opts=(-f pulse -sample_rate "$rate" -thread_queue_size 1024 -i "$audio" -c:a aac -b:a 160k)
+  else
+    echo "wf-recorder: sound server unavailable (stopped or silent mode); recording video only" >&2
+  fi
+fi
+ff=${XDG_DATA_HOME:-$HOME/.local/share}/omdroid/rec/wf-recorder
+if ! cmp -s /usr/bin/ffmpeg "$ff"; then
+  mkdir -p "${ff%/*}" && cp /usr/bin/ffmpeg "$ff.new" && chmod 755 "$ff.new" && mv -f "$ff.new" "$ff" || ff=/usr/bin/ffmpeg
+fi
+# Even dimensions for yuv420p; ultrafast keeps the tablet's CPU cost down.
+exec -a ffmpeg "$ff" -hide_banner -loglevel error -nostdin -y -thread_queue_size 512 "${input_opts[@]}" "${audio_opts[@]}" \
+  -vf 'scale=trunc(iw/2)*2:trunc(ih/2)*2' -c:v libx264 -preset ultrafast -crf 26 -pix_fmt yuv420p \
+  -movflags +faststart "$file"
