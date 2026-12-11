@@ -89,7 +89,28 @@ elif command -v lsof >/dev/null 2>&1; then
 fi
 '''
 
-SKIP_PORTS = {"22", "25", "53", "111", "631", "5355", "41641"}
+SKIP_PORTS = {"22", "25", "53", "80", "111", "443", "631", "5037", "5355", "6167", "41641"}
+DEV_PROCS = {
+    "node", "bun", "deno", "python", "python3", "uvicorn", "gunicorn", "flask",
+    "vite", "next-server", "esbuild", "ruby", "rails", "puma", "go", "air",
+    "cargo", "php", "java", "dotnet", "hugo", "astro", "webpack", "parcel",
+    "caddy", "http-server", "live-server", "ng",
+}
+INFRA_PROC_PREFIXES = (
+    "adb", "conduwuit", "mautrix", "synapse", "tailscale", "sshd", "systemd",
+    "cups", "avahi", "pulseaudio", "herdr", "docker", "containerd", "postgres",
+    "redis", "mongod", "mysqld", "nginx", "caddy-prod",
+)
+
+
+def is_dev_port(port_rec):
+    proc = str(port_rec.get("proc") or "").lower()
+    pnum = int(port_rec.get("port") or 0)
+    if any(proc.startswith(pref) for pref in INFRA_PROC_PREFIXES):
+        return False
+    if proc in DEV_PROCS:
+        return True
+    return 3000 <= pnum <= 9999 and proc not in ("", "?")
 
 
 def read_hosts():
@@ -303,7 +324,7 @@ def summarize_agents(agents):
     return f"{len(agents)} agent{'s' if len(agents) != 1 else ''}: " + ", ".join(parts)
 
 
-def cmd_preview(box):
+def cmd_preview(box, show_all=False):
     hosts = {h["name"]: h for h in read_hosts()}
     h = hosts.get(box)
     if box != LOCAL and h is None:
@@ -352,8 +373,10 @@ def cmd_preview(box):
             att = " · attached" if t["attached"] else ""
             print(f"  • {t['name']:<16} ({t['windows']} win{att})")
     if info.get("ports"):
-        rendered = ", ".join(f":{p['port']} ({p['proc']})" for p in info["ports"][:8])
-        print(f"\n\033[1mDev ports\033[0m (Ctrl-P to peek): {rendered}")
+        shown_ports = info["ports"] if show_all else [p for p in info["ports"] if is_dev_port(p)]
+        if shown_ports:
+            rendered = ", ".join(f":{p['port']} ({p['proc']})" for p in shown_ports[:8])
+            print(f"\n\033[1mDev ports\033[0m (Ctrl-P to peek): {rendered}")
     return 0
 
 
@@ -477,7 +500,7 @@ def main(argv):
             print(box)
         return 0
     if cmd == "preview" and len(argv) >= 2:
-        return cmd_preview(argv[1])
+        return cmd_preview(argv[1], show_all=("--all" in argv[2:]))
     if cmd == "sessions":
         return cmd_sessions(argv[1:])
     if cmd == "status":

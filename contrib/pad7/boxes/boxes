@@ -245,7 +245,7 @@ case ${1:-} in
   s|sessions) shift; pick_sessions "$@" ;;
   local) shift; open_local "${1:-}" 0 ;;
   status) shift; [[ -x $FLEET ]] || die "boxes-fleet missing"; "$FLEET" status "$@" ;;
-  preview) shift; [[ -x $FLEET ]] || die "boxes-fleet missing"; "$FLEET" preview "${1:?usage: boxes preview <name>}" ;;
+  preview) shift; [[ $# -ge 1 ]] || die "usage: boxes preview <name> [--all]"; [[ -x $FLEET ]] || die "boxes-fleet missing"; "$FLEET" preview "$@" ;;
   cp)
     shift
     [[ $# -ge 2 ]] || die "usage: boxes cp <src>... <dst>  (e.g. boxes cp mybox:~/app.log .)"

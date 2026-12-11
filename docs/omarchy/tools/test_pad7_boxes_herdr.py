@@ -194,6 +194,12 @@ class BoxesHerdrTest(unittest.TestCase):
             'HAGENTS\tomdroid\t{"result":{"agents":[{"agent":"claude","name":"omdroid","pane_id":"w1:p1","agent_status":"waiting","cwd":"/home/u/omdroid","terminal_title_stripped":"Check PR"},{"agent":"agy","name":"agy","pane_id":"w2:p1","agent_status":"working","cwd":"/home/u/omdroid","terminal_title_stripped":"coding"}]}}',
             "TMUX\tlegacy\t3\t1",
             'PORT\t127.0.0.1:5173\tusers:(("vite",pid=99,fd=12))',
+            'PORT\t127.0.0.1:8000\tusers:(("python3",pid=100,fd=5))',
+            'PORT\t127.0.0.1:5037\tusers:(("adb",pid=2,fd=4))',
+            'PORT\t127.0.0.1:6167\tusers:(("conduwuit",pid=3,fd=4))',
+            'PORT\t127.0.0.1:29319\tusers:(("mautrix-line",pid=4,fd=4))',
+            'PORT\t127.0.0.1:8123\tusers:(("mautrix-signal",pid=5,fd=4))',
+            'PORT\t0.0.0.0:443\tusers:(("caddy",pid=6,fd=4))',
             'PORT\t0.0.0.0:22\tusers:(("sshd",pid=1,fd=3))',
         ])
         info = mod.parse_probe("devbox", sample)
@@ -203,8 +209,8 @@ class BoxesHerdrTest(unittest.TestCase):
         self.assertEqual(len(info["herdr_sessions"][0]["agents"]), 2)
         self.assertEqual(info["herdr_sessions"][0]["agents"][0]["state"], "waiting")
         self.assertEqual(info["tmux_sessions"][0]["name"], "legacy")
-        self.assertEqual([p["port"] for p in info["ports"]], [5173])
-        self.assertEqual(info["ports"][0]["proc"], "vite")
+        dev_ports = [p for p in info["ports"] if mod.is_dev_port(p)]
+        self.assertEqual([p["port"] for p in dev_ports], [5173, 8000])
         self.assertIn("1 wait, 1 work", mod.summarize_agents(info["agents"]))
 
     def test_agents_peek_hides_agent_not_idle_json_and_preserves_long_names_and_pane(self):
